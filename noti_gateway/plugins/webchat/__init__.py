@@ -49,7 +49,8 @@ META = PluginMeta(name="WebChat",
                   version="1.0.0")
 
 # QQ 图片直链 host 白名单（防止面板代理被当作任意 SSRF 跳板）
-MEDIA_HOST_SUFFIXES = (".qq.com", ".qq.com.cn", ".qpic.cn", ".gtimg.cn")
+# qlogo.cn：用户头像 CDN（/v2/users/{openid}/info 的 avatar 实测落在 thirdqq.qlogo.cn）
+MEDIA_HOST_SUFFIXES = (".qq.com", ".qq.com.cn", ".qpic.cn", ".gtimg.cn", ".qlogo.cn")
 MEDIA_DOWNLOAD_TIMEOUT = 20.0
 MEDIA_MAX_BYTES = 30 * 1024 * 1024
 # 用户基本信息缓存：成功 6 小时 / 失败 10 分钟负缓存（防面板反复打官方接口）
@@ -57,6 +58,8 @@ USER_INFO_TTL = 6 * 3600
 USER_INFO_FAIL_TTL = 600
 
 _FRIEND_RE = re.compile(r"^friend_(.+)$")
+# 官方 user_openid（32 位十六进制）；放宽到通用 token 字符集，但拒绝会拼坏 URL 路径的字符
+_OPENID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 
 _media_client: httpx.AsyncClient | None = None
 
@@ -178,21 +181,21 @@ class WebchatPlugin:
     async def user_info(self, openid: str, fetch: bool = True) -> dict | None:
         """官方 GET /v2/users/{openid}/info（username/avatar/主动消息权限）。
 
-        fetch=False 仅查缓存（会话列表 enrich 用）；fetch=True 命中在飞任务则复用。
+        fetch=False 仅查缓存（过期则回旧值；会话列表 enrich 用，不阻塞、不打接口）；
+        fetch=True 未命中则拉取，同一 openid 的并发请求合并在飞任务上。
         """
+        if not _OPENID_RE.fullmatch(openid):
+            return None  # openid 拼进 URL 路径，先卡格式
         hit = self._user_cache.get(openid)
-        if hit and hit[0] > time.time():
+        if hit and (hit[0] > time.time() or not fetch):
             return hit[1]
         if not fetch:
-            return hit[1] if hit else None
+            return None
         task = self._user_tasks.get(openid)
         if task is None:
             task = asyncio.create_task(self._fetch_user_info(openid))
             self._user_tasks[openid] = task
-        try:
-            return await task
-        finally:
-            pass  # 任务自身在 finally 中摘除
+        return await asyncio.shield(task)  # 取消等待方不会取消共享的拉取任务
 
     async def _fetch_user_info(self, openid: str) -> dict | None:
         try:
@@ -220,6 +223,7 @@ class WebchatPlugin:
                 "allow_proactive_msg": bool(d.get("allow_proactive_msg")),
             }
             self._user_cache[openid] = (time.time() + USER_INFO_TTL, info)
+            self._prune_user_cache()
             if info["username"]:
                 # 官方资料回填会话显示名（本地别名仍由前端 localStorage 覆盖）
                 self.store.set_chat_name(f"friend_{openid}", info["username"])
@@ -230,6 +234,14 @@ class WebchatPlugin:
             return None
         finally:
             self._user_tasks.pop(openid, None)
+
+    def _prune_user_cache(self) -> None:
+        """缓存条目过多时清掉已过期的（成功与负缓存 alike），防长期运行无限增长。"""
+        if len(self._user_cache) <= 500:
+            return
+        now = time.time()
+        for k in [k for k, (exp, _) in self._user_cache.items() if exp <= now]:
+            self._user_cache.pop(k, None)
 
     # ---------------- 进站 ----------------
 
@@ -277,6 +289,8 @@ class WebchatPlugin:
             "nickname": "bot",
             "msg_id": str(rec.get("msg_id") or ""),
             "text": str(rec.get("text") or ""),
+            # text / markdown / image / file / ark / raw_qq：面板据此决定是否按 markdown 渲染
+            "kind": str(rec.get("kind") or "text"),
             "ts": int(time.time()),
         })
 
@@ -388,7 +402,16 @@ class WebchatPlugin:
                 await _media_client.aclose()
             _media_client = None
 
-        self.ctx.on_shutdown.append(_close_media_client)
+        async def _shutdown_webchat() -> None:
+            tasks = tuple(self._user_tasks.values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._user_tasks.clear()
+            await _close_media_client()
+
+        self.ctx.on_shutdown.append(_shutdown_webchat)
         log.info("webchat 面板已挂载 /webchat/（TOTP 登录）")
 
 

@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>NotiGateway</title>
+  <link rel="stylesheet" href="/gate/static/app.css?v=8">
+  <script src="/gate/static/app.js?v=8" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="gate-header">
+    <a class="gate-brand" href="/gate/"><span class="brand-mark" aria-hidden="true">N</span>NotiGateway</a>
+    <nav class="gate-nav" aria-label="统一导航">
+      <a href="/gate/" data-page="overview">总览</a>
+      <a href="/gate/webchat">WebChat</a>
+      <a href="/gate/reminders" data-page="reminders">提醒</a>
+      <a href="/gate/ai" data-page="ai">AI</a>
+    </nav>
+    <button id="logout" class="quiet compact" type="button" hidden>退出登录</button>
+  </header>
+
+  <div id="sessionLoading" class="session-state" role="status">正在检查登录状态…</div>
+  <section id="loginPanel" class="login-panel" aria-labelledby="loginTitle" hidden>
+    <div class="eyebrow">NOTIGATEWAY · 安全登录</div>
+    <h1 id="loginTitle">欢迎回来</h1>
+    <p class="muted">输入现有验证器中的 6 位动态码，正确时自动进入；也可点击按钮验证。</p>
+    <form id="loginForm">
+      <label for="loginCode">TOTP 动态码</label>
+      <input id="loginCode" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" autocomplete="one-time-code" required>
+      <button id="loginSubmit" class="primary full" type="submit">验证并进入</button>
+      <p id="loginError" class="feedback" role="alert"></p>
+    </form>
+    <p class="small muted">本标签页内切换页面、刷新免验证，单次最长 3 小时；到期后需重新验证。</p>
+  </section>
+  <section id="sessionError" class="session-state" hidden>
+    <p id="sessionErrorText" role="alert"></p>
+    <button id="sessionRetry" type="button">重新检查</button>
+  </section>
+
+  <main id="main" class="gate-main" tabindex="-1" hidden>
+    <div id="pageError" class="notice error" role="alert" hidden></div>
+
+    <section id="overviewPage" data-view="overview" hidden>
+      <div class="page-heading">
+        <div><div class="eyebrow">工作台</div><h1>总览</h1><p class="muted">消息、提醒与 AI，一个入口。</p></div>
+        <button id="overviewRefresh" type="button">刷新状态</button>
+      </div>
+      <p id="overviewStatus" class="feedback" role="status"></p>
+      <div class="stats-grid" id="overviewStats" aria-busy="true">
+        <article class="card stat"><span class="muted">网关</span><strong id="healthValue">—</strong><span id="healthDetail" class="small muted">等待状态</span></article>
+        <article class="card stat"><span class="muted">QQ 连接</span><strong id="qqValue">—</strong><span class="small muted">实时连接状态</span></article>
+        <article class="card stat"><span class="muted">进行中的提醒</span><strong id="reminderValue">—</strong><span class="small muted">Asia/Shanghai</span></article>
+        <article class="card stat"><span class="muted">AI</span><strong id="aiValue">—</strong><span id="aiModel" class="small muted">等待配置状态</span></article>
+      </div>
+      <div class="feature-grid">
+        <a class="card feature-link" href="/gate/webchat"><span class="feature-symbol" aria-hidden="true">↗</span><h2>WebChat</h2><p class="muted">查看会话、图片与文件，主动发送或被动回复。</p><span class="text-link">打开消息面板 →</span></a>
+        <a class="card feature-link" href="/gate/reminders"><span class="feature-symbol" aria-hidden="true">◷</span><h2>提醒管理</h2><p class="muted">用自然语言设定时间，查看计划与执行状态。</p><span class="text-link">管理提醒 →</span></a>
+        <a class="card feature-link" href="/gate/ai"><span class="feature-symbol" aria-hidden="true">✦</span><h2>AI 工作区</h2><p class="muted">独立会话、角色预设与参数设置，回答保留在网页。</p><span class="text-link">打开 AI →</span></a>
+      </div>
+      <section class="card" aria-labelledby="runtimeTitle"><h2 id="runtimeTitle">运行概况</h2><dl id="runtimeStats" class="runtime-stats"><div><dt>队列与代理状态</dt><dd>等待加载</dd></div></dl></section>
+    </section>
+
+    <section id="remindersPage" data-view="reminders" hidden>
+      <div class="page-heading"><div><div class="eyebrow">日程</div><h1>提醒管理</h1><p class="muted">所有时间均按北京时间 <strong>Asia/Shanghai · UTC+8</strong> 解析和展示。</p></div></div>
+      <div id="reminderAvailability" class="notice" role="status" hidden></div>
+      <div class="reminders-layout">
+        <section class="card" aria-labelledby="createReminderTitle">
+          <h2 id="createReminderTitle">创建提醒</h2>
+          <form id="reminderForm" class="stack">
+            <label for="reminderWhen">什么时候</label>
+            <input id="reminderWhen" type="text" placeholder="例如：明天上午9点" maxlength="120" aria-describedby="reminderWhenHint" required>
+            <p id="reminderWhenHint" class="small muted">只填时间，事项写在标题或内容中。例：10分钟后、明天上午9点。下方可展开完整格式。</p>
+            <label for="reminderTitle">标题</label>
+            <input id="reminderTitle" type="text" placeholder="例如：站会" maxlength="200" required>
+            <label for="reminderBody">提醒内容</label>
+            <textarea id="reminderBody" rows="4" maxlength="8000" placeholder="需要提醒的具体事项（可选）"></textarea>
+            <button id="reminderCreate" class="primary" type="submit" disabled>创建提醒</button>
+            <p id="reminderCreateStatus" class="feedback" role="status"></p>
+          </form>
+          <details id="reminderTimeHelp" class="reminder-help">
+            <summary>支持的时间格式与重复规则</summary>
+            <p>在“什么时候”中直接填写下列写法，不加 <code>#提醒</code> 或事项内容。所有日期和时刻均使用北京时间 <strong>Asia/Shanghai · UTC+8</strong>，不随设备时区改变。</p>
+            <table>
+              <caption>可填写的时间表达式</caption>
+              <thead><tr><th scope="col">类型</th><th scope="col">写法与含义</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">相对时长</th><td><code>30分钟后</code>、<code>半小时后</code>、<code>10s</code>、<code>5m</code>、<code>2h</code>、<code>3d</code>、<code>in 5min</code>。从创建时刻起计算；支持整数秒、分、小时、天，可省略“后”。</td></tr>
+                <tr><th scope="row">一次性时刻</th><td><code>18:00</code>、<code>9点15分</code>、<code>9点半</code>、<code>九点十五</code>、<code>下午3点</code>、<code>晚上8点半</code>。不带日期时，今天未过用今天，否则用明天。</td></tr>
+                <tr><th scope="row">相对日期</th><td><code>今天 18:00</code>、<code>今晚 20:00</code>、<code>明天 9点</code>、<code>后天 09:00</code>、<code>大后天 10:00</code>。明确写“今天／今晚”且时刻已过会报错。</td></tr>
+                <tr><th scope="row">指定星期</th><td><code>周三 09:00</code>、<code>星期五 18:00</code>：下一次对应星期，今天未过也算今天。<code>下周一 09:00</code>、<code>下下周三 10:00</code>：下一个／下下个自然周的指定日期，仅执行一次。</td></tr>
+                <tr><th scope="row">数字日期</th><td><code>2027-01-15 09:00</code>、<code>2027-01-15 09:00:30</code>、<code>11-20 09:00</code>。完整日期可带秒；短日期使用当年，日期与时刻之间要有空格。</td></tr>
+                <tr><th scope="row">中文日期</th><td><code>2027年1月15日 9点</code>、<code>27年1月15号 9点</code>、<code>11月20日 9点</code>。两位年份按 20xx 年理解，省略年份使用当年。</td></tr>
+                <tr><th scope="row">紧凑日期</th><td><code>20270115 9点</code>、<code>270115 9点</code>、<code>1120 9点</code>，依次为 YYYYMMDD、YYMMDD、MMDD；日期后用空格接时刻。</td></tr>
+                <tr><th scope="row">每天</th><td><code>每天 08:30</code>、<code>每日 9点</code>。每日在指定时刻重复，也可用 <code>每天 下午3点</code>。</td></tr>
+                <tr><th scope="row">每周／周末</th><td><code>每周一三五 10:00</code>、<code>每周一至周五 09:00</code>、<code>每周六、日 10:00</code>、<code>周末 10:00</code>。星期可写一至六、日／天或 1–7；“周末／每周末”固定为周六、周日。</td></tr>
+                <tr><th scope="row">工作日</th><td><code>工作日 09:00</code>。参照节假日安排的工作日提醒；新建后的首次时间及补班行为请看下方说明。</td></tr>
+                <tr><th scope="row">每月</th><td><code>每月1号 09:00</code>、<code>每月1、15号 09:00</code>、<code>每月最后一天 09:00</code>、<code>每月末 09:00</code>。日期支持 1–31；<code>每月 09:00</code> 表示每月 1 号。</td></tr>
+                <tr><th scope="row">每年</th><td><code>每年11月20日 09:00</code>、<code>每年2月29日 09:00</code>。后一种只在闰年触发；不存在的日期不能使用。</td></tr>
+                <tr><th scope="row">分钟／小时重复</th><td><code>每分钟</code>、<code>每15分钟</code>、<code>每半小时</code>、<code>每小时</code>、<code>每小时30分</code>、<code>每隔2小时</code>。分钟数须整除 60；小时数为 1–23。</td></tr>
+                <tr><th scope="row">按天／月重复</th><td><code>每3天 09:00</code>、<code>每2个月 9点</code>、<code>每半个月 9点</code>、<code>每半年 9点</code>。天数为 1–31，月数为 1–12，均须填写时刻；半个月为每月 1、15 号，半年为 1、7 月的 1 号。</td></tr>
+                <tr><th scope="row">自定义 cron</th><td><code>0 9 * * *</code>（每天 09:00）、<code>cron 0 9 L * *</code>（每月最后一天 09:00）、<code>0 9 1 1,4,7,10 *</code>（每季度首月 1 号 09:00）。可省略开头的 <code>cron</code>。</td></tr>
+              </tbody>
+            </table>
+            <h3>cron 为五段：分 时 日 月 周</h3>
+            <table>
+              <caption>cron 字段取值</caption>
+              <thead><tr><th scope="col">字段</th><th scope="col">范围</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">分／时</th><td>分钟 0–59；小时 0–23。</td></tr>
+                <tr><th scope="row">日／月</th><td>日 1–31；月 1–12。日字段独立的 <code>L</code> 表示月末，可写 <code>1,L</code>。</td></tr>
+                <tr><th scope="row">周</th><td>0–7；1 为周一，0 和 7 都为周日。</td></tr>
+              </tbody>
+            </table>
+            <p>每段支持 <code>*</code>、数字、逗号列表、区间（<code>1-5</code>）和步长（<code>*/15</code>、<code>9-17/2</code>、<code>5/10</code>）。日与周同时受限时取“或”：<code>0 9 13 * 1</code> 是每月 13 号或每周一 09:00。</p>
+            <h3>日期顺延、节假日与边界</h3>
+            <ul>
+              <li>不带日期的时刻已过会顺延到明天；裸星期当天已过会顺延一周。明确日期、短日期、中文日期和紧凑日期不会自动顺延到下一年。过去的明确时刻可能在补发窗口内立即补发，超窗则标记“已错过”；重复提醒超窗会跳到下一次。</li>
+              <li>日期必须带时刻。<code>1115</code> 会当作 11 月 15 日并提示补时刻；表示时刻请写 <code>11:15</code>。“下周”须带具体星期，不支持“下周末”。本输入不接收斜线日期、ISO 的 T／Z／时区偏移写法或 epoch 时间戳。</li>
+              <li>时刻为 0–23 点、0–59 分。可加凌晨、早上、上午、中午、下午、傍晚、晚上、深夜等时段词，如 <code>下午3点</code> 为 15:00；24 小时制直接写 <code>15:00</code>。<code>晚上12点</code> 按 00:00 解析，跨日请明确写 <code>明天 00:00</code>。</li>
+              <li>重复规则按日历对齐，不从创建时间开始计间隔：每 2 小时从 00:00 起，每 3 天从每月 1 号起，每 2 个月从 1 月的 1 号起。跨日、月末会重新对齐；每月 31 号跳过没有 31 号的月份，月末请写“每月最后一天”。</li>
+              <li>“工作日”后续日期参照已提供的节假日安排，跳过放假日；节假日功能启用时覆盖周末调休补班，缺少安排时按周一至周五。新建后的首次时间仍可能落在法定假日，请核对列表中的下次时间。“每周一至周五”和自定义 cron 只按星期，不调整节假日。</li>
+              <li>相对时长请用单一单位，如 <code>90分钟后</code>。重复规则不支持秒级、每 45 分钟、每 2 周或每 2 年；季度请使用上面的五段 cron。cron 不支持秒／年字段、月份英文名、<code>@daily</code>、<code>?</code>、<code>W</code>、<code>#</code> 或 <code>L-3</code>。</li>
+            </ul>
+          </details>
+        </section>
+        <section class="card reminder-list-card" aria-labelledby="reminderListTitle">
+          <div class="section-heading"><h2 id="reminderListTitle">提醒列表</h2><button id="remindersRefresh" class="compact" type="button">刷新</button></div>
+          <div class="list-toolbar"><label for="reminderFilter">状态</label><select id="reminderFilter"><option value="active">进行中</option><option value="done">已完成</option><option value="cancelled">已取消</option><option value="missed">已错过</option><option value="all">全部状态</option></select><span id="reminderCount" class="small muted"></span></div>
+          <p id="reminderListStatus" class="feedback" role="status"></p>
+          <div id="reminderList" class="reminder-list" aria-live="polite"></div>
+          <p class="small muted list-note">每次最多显示 100 条；取消只影响后续执行。</p>
+        </section>
+      </div>
+    </section>
+
+    <section id="aiPage" data-view="ai" hidden>
+      <div class="ai-layout">
+        <aside class="ai-sidebar" id="aiSidebar" aria-labelledby="aiSessionsTitle">
+          <a class="ai-wordmark" href="/gate/ai" aria-label="AI 工作区"><span class="ai-mark" aria-hidden="true">✦</span>Noti AI</a>
+          <div class="section-heading"><h2 id="aiSessionsTitle">最近对话</h2><button id="aiSessionsRefresh" class="quiet compact" type="button" title="刷新会话列表">↻</button></div>
+          <form id="aiNewForm" class="new-session"><label class="sr-only" for="aiNewName">新会话名称</label><input id="aiNewName" type="text" maxlength="20" pattern="[^\s]+" title="1–20 个字符，不含空格且不能为纯数字" placeholder="新对话名称" required><button id="aiNewSubmit" class="primary compact" type="submit">＋ 新建</button></form>
+          <p id="aiSessionsStatus" class="feedback" role="status"></p>
+          <div id="aiSessions" class="ai-sessions" aria-label="AI 会话列表"></div>
+          <div class="ai-sidebar-foot"><span>网页独立会话</span><a href="https://github.com/deepseek-ai/chat-demo" target="_blank" rel="noopener noreferrer">界面致谢 DeepSeek</a></div>
+        </aside>
+        <button class="ai-sidebar-scrim" id="aiSidebarScrim" type="button" aria-label="关闭会话侧栏" hidden></button>
+        <section class="ai-chat" aria-label="AI 当前会话">
+          <header class="ai-chat-toolbar"><button id="aiSidebarToggle" class="quiet compact" type="button" aria-controls="aiSidebar" aria-expanded="false" aria-label="展开会话列表">☰</button><div><strong id="aiChatTitle">新的对话</strong><span id="aiChatModel" class="small muted"></span></div><button id="aiSettingsOpen" class="quiet compact" type="button" aria-haspopup="dialog">⚙ 设置</button></header>
+          <div id="aiNoSession" class="ai-welcome"><span class="ai-welcome-mark" aria-hidden="true">✦</span><h1>今天有什么可以帮你？</h1><p>在侧栏新建或选择对话，即可开始。</p><button id="aiWelcomeNew" type="button" class="primary">＋ 开始新对话</button></div>
+          <div id="aiSessionPanel" hidden>
+            <div id="aiSessionSettings" hidden>
+            <h3>当前会话</h3>
+            <form id="aiRenameForm" class="ai-session-heading"><label class="sr-only" for="aiSessionName">当前会话名称</label><input id="aiSessionName" type="text" maxlength="20" pattern="[^\s]+" title="1–20 个字符，不含空格且不能为纯数字" required><button id="aiRename" class="compact" type="submit">重命名</button><button id="aiClear" class="quiet compact" type="button">清历史</button><button id="aiDelete" class="danger compact" type="button">删除</button></form>
+            <div class="preset-row"><label for="aiPreset">角色预设</label><select id="aiPreset"><option value="">全局默认</option></select><button id="aiPresetSave" class="compact" type="button">应用预设</button></div>
+            <p id="aiPresetDescription" class="small muted"></p>
+            <details id="aiOverrides" class="settings-details"><summary>会话参数覆盖 <span class="small muted">勾选后覆盖预设 / 全局默认</span></summary>
+              <form id="aiOverrideForm" class="stack">
+                <div class="override-grid">
+                  <div class="override-field session-model-summary"><label>当前模型</label><p id="overrideModelSummary" class="small muted">使用输入框上方的模型选择器切换；其他会话覆盖不会改变。</p><button id="aiSessionModelManage" class="quiet compact" type="button">管理模型</button></div>
+                  <div class="override-field"><label class="check"><input type="checkbox" data-override="temperature">温度</label><input id="overrideTemperature" type="number" step="0.01" min="0" max="2" aria-label="覆盖温度" placeholder="0–2" disabled></div>
+                  <div class="override-field"><label class="check"><input type="checkbox" data-override="top_p">top_p</label><input id="overrideTopP" type="number" step="any" min="0.001" max="1" aria-label="覆盖 top_p" placeholder="0–1" disabled></div>
+                  <div class="override-field"><label class="check"><input type="checkbox" data-override="max_tokens">最大输出 token</label><input id="overrideMaxTokens" type="number" min="1" step="1" aria-label="覆盖最大输出 token" disabled></div>
+                  <div class="override-field"><label class="check"><input type="checkbox" data-override="history_turns">上下文消息条数</label><input id="overrideHistory" type="number" min="1" max="50" step="1" aria-label="覆盖上下文消息条数" disabled></div>
+                  <div class="override-field"><label class="check"><input type="checkbox" data-override="search">供应商搜索参数</label><select id="overrideSearch" aria-label="覆盖供应商搜索参数" disabled><option value="false">关闭</option><option value="true">开启</option></select></div>
+                </div>
+                <label class="check"><input type="checkbox" data-override="system">覆盖角色设定</label><textarea id="overrideSystem" rows="3" maxlength="2000" aria-label="覆盖角色设定" placeholder="勾选后填写角色设定；取消勾选恢复继承" disabled></textarea>
+                <p class="small muted">上下文按“用户 + 助手”的消息条数计算。联网仅表示本轮允许搜索；实际工具调用与来源以回答中的观测事件为准，不保证每轮检索。</p>
+                <div class="actions"><button id="aiOverrideSave" type="submit">保存覆盖</button><button id="aiOverrideReset" class="quiet" type="button">全部恢复继承</button></div>
+              </form>
+            </details>
+            <p id="aiEffective" class="small muted effective-summary"></p>
+            <p id="aiSessionSettingsStatus" class="feedback" role="status"></p>
+            </div>
+            <div id="aiHistory" class="ai-history" aria-label="聊天历史" role="log" aria-live="polite" aria-relevant="additions text"></div>
+            <div class="ai-composer-area">
+              <p id="aiSessionStatus" class="feedback ai-session-status" role="status"></p>
+              <div id="aiModelPicker" class="ai-model-picker" role="dialog" aria-label="选择当前会话模型" hidden>
+                <div class="ai-model-search"><label class="sr-only" for="aiModelSearch">搜索模型或供应商</label><input id="aiModelSearch" type="search" placeholder="搜索模型或供应商…" autocomplete="off" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="aiModelResults"><button id="aiModelPickerClose" class="quiet compact" type="button" aria-label="关闭模型选择">✕</button></div>
+                <div id="aiModelResults" class="ai-model-results" role="listbox" aria-label="可用模型"></div>
+                <button id="aiManageModels" class="quiet ai-model-manage" type="button">⚙ 管理模型</button>
+              </div>
+              <form id="aiMessageForm" class="ai-composer">
+                <div class="composer-modelbar"><button id="aiModelPickerToggle" class="ai-model-trigger" type="button" aria-haspopup="dialog" aria-controls="aiModelPicker" aria-expanded="false" disabled><span aria-hidden="true">◇</span><span id="aiModelPickerLabel">选择模型</span><span aria-hidden="true">⌄</span></button><span id="aiModelSaveStatus" class="small muted" role="status"></span></div>
+                <label class="sr-only" for="aiMessage">发给 AI 的消息</label><textarea id="aiMessage" rows="2" maxlength="4000" placeholder="给 Noti AI 发送消息" disabled></textarea>
+                <div class="composer-bottom"><div class="composer-options"><button id="aiThinking" class="composer-toggle" type="button" aria-pressed="false" title="仅本轮请求深度思考"><span aria-hidden="true">◈</span>深度思考</button><button id="aiSearch" class="composer-toggle" type="button" aria-pressed="false" title="仅本轮请求联网搜索；实际调用会显示在回答中"><span aria-hidden="true">◎</span>联网搜索</button></div><button id="aiStop" class="ai-stop" type="button" aria-label="停止生成" hidden>■ 停止</button><button id="aiSend" class="primary ai-send" type="submit" disabled aria-label="发送消息">↑</button></div>
+              </form>
+              <p id="aiSendHint" class="ai-composer-hint">正在加载配置</p>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <dialog id="aiSettingsDialog" class="ai-settings-dialog" aria-labelledby="aiSettingsTitle">
+        <header class="ai-settings-header"><div><h2 id="aiSettingsTitle">设置</h2><p class="small muted">配置保存在网关服务器，密钥不会回显。</p></div><button id="aiSettingsClose" class="quiet compact" type="button" aria-label="关闭设置">✕</button></header>
+        <div class="ai-settings-shell">
+          <nav class="ai-settings-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+            <button id="aiSettingsTabGeneral" type="button" role="tab" data-settings-tab="general" aria-selected="true" aria-controls="aiSettingsPanelGeneral">⚙ 通用</button>
+            <button id="aiSettingsTabModels" type="button" role="tab" data-settings-tab="models" aria-selected="false" aria-controls="aiSettingsPanelModels" tabindex="-1">◇ 模型</button>
+            <button id="aiSettingsTabSearch" type="button" role="tab" data-settings-tab="search" aria-selected="false" aria-controls="aiSettingsPanelSearch" tabindex="-1">◎ 联网与角色</button>
+            <button id="aiSettingsTabSession" type="button" role="tab" data-settings-tab="session" aria-selected="false" aria-controls="aiSettingsPanelSession" tabindex="-1">☰ 当前会话</button>
+          </nav>
+          <div class="ai-settings-body">
+            <div class="ai-settings-readiness"><div id="aiReadiness" class="notice" role="status">正在读取 AI 状态…</div><p id="aiQQStatus" class="small muted" role="status"></p></div>
+            <section id="aiSettingsPanelModels" class="ai-settings-panel" role="tabpanel" aria-labelledby="aiSettingsTabModels" tabindex="0" hidden>
+              <div class="section-heading"><div><h3>供应商与模型</h3><p class="small muted">原生 OpenAI Chat Completions 协议。手动管理，不自动探测连接或模型。</p></div><div class="actions"><button id="aiProvidersRefresh" class="quiet compact" type="button">刷新列表</button><button id="aiProviderAdd" class="primary compact" type="button">＋ 供应商</button></div></div>
+              <p id="aiProvidersStatus" class="feedback" role="status">正在读取模型目录…</p>
+              <form id="aiDefaultModelForm" class="ai-default-model"><label for="aiDefaultModel">新网页会话的默认模型</label><div class="default-model-controls"><select id="aiDefaultModel" disabled><option value="">请选择模型</option></select><button id="aiDefaultSave" class="compact" type="submit" disabled>保存默认</button></div><p class="small muted">仅影响之后新建的网页会话，不改变现有会话或 QQ 默认模型。</p><p id="aiDefaultStatus" class="feedback" role="status"></p></form>
+              <div id="aiProviderCreate"></div><div id="aiProviderList" class="provider-list"></div>
+            </section>
+            <form id="aiConfigForm" autocomplete="off">
+              <section id="aiSettingsPanelGeneral" class="ai-settings-panel" role="tabpanel" aria-labelledby="aiSettingsTabGeneral" tabindex="0">
+                <section id="aiConfig" class="config-card" aria-labelledby="aiConfigTitle"><div class="section-heading"><div><h3 id="aiConfigTitle">通用配置</h3><p class="small muted">全局生成参数即时生效；连接和模型统一在“模型”中管理。</p></div><button id="aiConfigRefresh" class="compact" type="button">重新读取</button></div>
+                  <fieldset id="aiConfigFields" disabled>
+                    <label class="switch-row"><input id="configEnabled" type="checkbox"><span><strong>启用 AI 发送</strong><span class="small muted">保存操作不调用模型，QQ 端沿用现有准入名单。</span></span></label>
+                    <div class="form-grid">
+                      <div class="full-span"><label for="configSystem">默认角色设定</label><textarea id="configSystem" rows="3" maxlength="8000"></textarea></div>
+                      <div><label for="configTemperature">温度（0–2，可留空）</label><input id="configTemperature" type="number" min="0" max="2" step="0.01"></div>
+                      <div><label for="configTopP">top_p（0–1，可留空）</label><input id="configTopP" type="number" min="0.001" max="1" step="any"></div>
+                      <div><label for="configMaxTokens">最大输出 token（可留空）</label><input id="configMaxTokens" type="number" min="1" step="1"></div>
+                      <div><label for="configHistory">上下文消息条数（1–50）</label><input id="configHistory" type="number" min="1" max="50" step="1" required></div>
+                      <div><label for="configTimeout">请求超时（秒）</label><input id="configTimeout" type="number" min="1" max="300" step="1" required></div>
+                    </div>
+                  </fieldset>
+                </section>
+              </section>
+              <section id="aiSettingsPanelSearch" class="ai-settings-panel" role="tabpanel" aria-labelledby="aiSettingsTabSearch" tabindex="0" hidden>
+                <h3>联网与角色</h3><p class="small muted">供应商参数仅在实际发送时使用，不自动联网测试。</p>
+                <fieldset id="aiSearchFields" disabled>
+                  <label class="switch-row"><input id="configSearchEnabled" type="checkbox"><span><strong>默认启用联网</strong><span class="small muted">应用于继承全局设置的会话；角色预设或会话可覆盖。</span></span></label>
+                  <label for="configSearchBody">现有连接的搜索请求体（JSON 对象）</label><textarea id="configSearchBody" class="code-input" rows="5" spellcheck="false" placeholder="{}"></textarea><p id="configSearchHint" class="small muted">仅配置“现有连接”；其他供应商在对应卡片中编辑搜索参数。</p>
+                  <label for="configPresets">角色预设库（JSON 对象）</label><textarea id="configPresets" class="code-input" rows="7" spellcheck="false" placeholder="{}"></textarea><p class="small muted">格式：{"名称":{"desc":"说明","system":"角色设定","temperature":0.7}}。同名配置覆盖内置预设。</p>
+                </fieldset>
+              </section>
+              <div id="aiConfigActions" class="config-form-actions"><p id="aiConfigStatus" class="feedback" role="status">正在读取配置…</p><div class="actions"><button id="aiConfigSave" class="primary" type="submit" disabled>保存通用 / 联网与角色</button><span class="small muted">不会自动测试或调用模型</span></div></div>
+            </form>
+            <section id="aiSettingsPanelSession" class="ai-settings-panel" role="tabpanel" aria-labelledby="aiSettingsTabSession" tabindex="0" hidden><p id="aiSessionEmpty" class="small muted">先新建或选择会话，即可管理名称、角色和覆盖参数。</p><div id="aiSettingsSession"></div></section>
+          </div>
+        </div>
+        <footer class="ai-settings-footer">聊天界面参考 <a href="https://github.com/deepseek-ai/chat-demo" target="_blank" rel="noopener noreferrer">DeepSeek chat-demo</a> · <a href="/gate/static/chat-demo.LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></footer>
+      </dialog>
+    </section>
+  </main>
+
+  <dialog id="confirmDialog" aria-labelledby="confirmTitle"><form method="dialog"><h2 id="confirmTitle">确认操作</h2><p id="confirmText"></p><div class="actions dialog-actions"><button value="cancel" autofocus>返回</button><button id="confirmAccept" class="danger" value="confirm">确认</button></div></form></dialog>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <noscript><p class="notice">此工作台需要启用 JavaScript 才能登录和管理。不会在此页面加载任何第三方脚本。</p></noscript>
+</body>
+</html>

@@ -1,7 +1,7 @@
 """派发语义回归：纯文本「到了就发」不被文件上传堵住；同目标富媒体严格 FIFO 保序。
 
-场景（同一目标 qq:default，mock QQ 每个接口 sleep 模拟慢上传链路）：
-  A = 富媒体事件（上传链路 4 个接口 × 0.15s，> 0.5s 才发出文件消息）
+场景（同一目标 qq:default，mock QQ 用事件闩锁模拟慢上传，兼容直传与分片）：
+  A = 富媒体事件（首个上传接口等待显式放行，确保 B 在上传途中提交）
   B = 纯文本通知（在 A 投递途中提交）
   C、D = 富媒体事件（紧跟 B 提交）
 断言：
@@ -68,9 +68,14 @@ async def _post(c: httpx.AsyncClient, url: str, payload: dict) -> httpx.Response
                                  "content-type": "application/json"})
 
 
-def build_mock_qq() -> FastAPI:
+def build_mock_qq(upload_started: asyncio.Event, release_upload: asyncio.Event) -> FastAPI:
     app = FastAPI()
-    sl = 0.15  # 每个上传接口 0.15s，制造"文件慢、文本快"的窗口
+    sl = 0.15  # 模拟接口延迟；测试前置条件由事件同步保证，不依赖该时长
+
+    async def hold_first_upload(body: dict) -> None:
+        if body.get("file_name") == "1.png":
+            upload_started.set()
+            await release_upload.wait()
 
     @app.post("/app/getAppAccessToken")
     async def token():
@@ -93,8 +98,9 @@ def build_mock_qq() -> FastAPI:
 
     @app.post("/v2/users/{uid}/upload_prepare")
     async def prep(uid: str, request: Request):
-        await asyncio.sleep(sl)
         body = await request.json()
+        await hold_first_upload(body)
+        await asyncio.sleep(sl)
         return {
             "upload_id": f"up-{body.get('file_name', '')}",
             "block_size": str(int(body["file_size"])),
@@ -115,8 +121,9 @@ def build_mock_qq() -> FastAPI:
 
     @app.post("/v2/users/{uid}/files")
     async def files(uid: str, request: Request):
-        await asyncio.sleep(sl)
         body = await request.json()
+        await hold_first_upload(body)
+        await asyncio.sleep(sl)
         return {"file_info": f"FIC:{body.get('file_name', '')}", "ttl": 86400, "id": "m"}
 
     return app
@@ -175,8 +182,10 @@ async def main() -> int:
     from noti_gateway.server import create_app
 
     app = create_app(load_config(str(cfg_path)))
+    upload_started, release_upload = asyncio.Event(), asyncio.Event()
     servers = [
-        uvicorn.Server(uvicorn.Config(build_mock_qq(), host="127.0.0.1", port=QQ_PORT, log_level="warning")),
+        uvicorn.Server(uvicorn.Config(build_mock_qq(upload_started, release_upload),
+                                      host="127.0.0.1", port=QQ_PORT, log_level="warning")),
         uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning")),
     ]
     tasks = [asyncio.create_task(s.serve()) for s in servers]
@@ -200,7 +209,7 @@ async def main() -> int:
         r = await _post(c, f"{base}/n/x", {
             "title": "A-文件1", "image": {"b64": PNG_B64, "mime": "image/png", "name": "1.png"}})
         check(r.status_code == 202, f"A 受理 (实际 {r.status_code})")
-        await asyncio.sleep(0.15)  # A 进入上传链路（约 0.7s 才发完）
+        await asyncio.wait_for(upload_started.wait(), timeout=5)
 
         print("[2] A 上传途中提交：纯文本 B + 文件 C/D")
         r = await _post(c, f"{base}/n/x", {"body": "B-通知内容"})
@@ -209,6 +218,12 @@ async def main() -> int:
             "title": "C-文件2", "image": {"b64": PNG_B64, "mime": "image/png", "name": "2.png"}})
         await _post(c, f"{base}/n/x", {
             "title": "D-文件3", "image": {"b64": PNG_B64, "mime": "image/png", "name": "3.png"}})
+
+        try:
+            check(await wait_until(lambda: any(k.startswith("text:") and "B-通知" in k for k in ORDER),
+                                   timeout=5), "A 上传未放行时 B 通知已送达")
+        finally:
+            release_upload.set()
 
         print("[3] 断言送达顺序")
         check(await wait_until(lambda: len(ORDER) >= 7, timeout=20), f"7 条消息送达 (实际 {len(ORDER)})")
@@ -232,8 +247,9 @@ async def main() -> int:
         check(st["counters"]["dead"] == 0, "无死信")
         print(f"\n  送达顺序: {ORDER}")
 
-    for t in tasks:
-        t.cancel()
+    for server in servers:
+        server.should_exit = True
+    await asyncio.gather(*tasks, return_exceptions=True)
     if failures:
         print(f"\nFAILED: {len(failures)} 项")
         return 1

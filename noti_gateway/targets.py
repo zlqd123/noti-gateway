@@ -184,12 +184,36 @@ class QQAuthError(Exception):
 
 
 # markdown/键盘权限缺失特征：QQ 开放平台对未申请权限的 bot 返回 400 +
-# message 带 markdown/keyboard/模板 等字样（契约同 opencode/dsh 客户端的降级判据）。
-_MD_PERM_RE = re.compile(r"markdown|keyboard|模板|权限|not.?allow|permission", re.I)
+# 报文带 markdown/keyboard/模板 字样（判据与 opencode 客户端已验证的降级规则一致）。
+# 刻意不收「权限/permission」等宽泛字样：主动消息无权限等无关的 400 不应触发文本重发。
+_MD_PERM_RE = re.compile(r"markdown|keyboard|模板", re.I)
 
 
 def _looks_like_md_perm(status: int, text: str) -> bool:
     return status == 400 and bool(_MD_PERM_RE.search(text or ""))
+
+
+# QQ 文本消息码点上限（契约同 dsh qq-gw 的 QQ_TEXT_MAX_CODEPOINTS；markdown 上限更高，降级时需截断）
+QQ_TEXT_MAX_CODEPOINTS = 2000
+
+_MD_BOLD_RE = re.compile(r"(\*\*|__|~~)(.+?)\1")
+_MD_EM_RE = re.compile(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])")
+_MD_CODE_RE = re.compile(r"`{1,3}([^`\n]+)`{1,3}")
+_MD_PREFIX_RE = re.compile(r"^[ \t]{0,3}(#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+)", re.M)
+
+
+def _md_to_text(text: str) -> str:
+    """markdown 降级纯文本时的轻量还原：去标题/引用/列表前缀与加粗/斜体/删除线/行内代码标记。
+
+    只处理最基础的行内与行首语法，不求完整（复杂 markdown 原样保留可读性）。
+    """
+    def prefix(m: re.Match) -> str:
+        return "\u2022 " if m.group(1)[0] in "-*+" else ""
+
+    t = _MD_PREFIX_RE.sub(prefix, text)
+    t = _MD_CODE_RE.sub(r"\1", t)
+    t = _MD_BOLD_RE.sub(r"\2", t)
+    return _MD_EM_RE.sub(r"\1", t)
 
 
 class QQBotTarget:
@@ -250,6 +274,24 @@ class QQBotTarget:
             return payload
         return None
 
+    async def _md_text_fallback(self, n: Notification) -> SendResult:
+        """markdown 路径被平台以「无权限/不支持」拒绝时的纯文本降级。
+
+        通知带标题/正文 -> 原文本渲染（模板或默认文本，与未套卡片时一致，agents 卡片走这里）；
+        仅 markdown    -> 卡片正文轻量去标记后当文本，超 QQ 文本上限截断；
+        两者皆空（模板消息等）-> 无可降内容，返回失败不重发。
+        """
+        content = str((n.markdown or {}).get("content") or "")
+        if n.title or n.body:
+            text = render(self.cfg.template, n, default_text(n))
+        elif content.strip():
+            text = _md_to_text(content)
+        else:
+            return fail(self.id, 400, "markdown 被拒且无可降级的文本内容", retryable=False)
+        if len(text) > QQ_TEXT_MAX_CODEPOINTS:
+            text = text[: QQ_TEXT_MAX_CODEPOINTS - 1] + "…"
+        return await self._send_text(n, raw_text=text)
+
     async def _send_special(self, n: Notification) -> SendResult:
         """markdown/keyboard/ark/raw_qq 专用载荷发送。
 
@@ -262,8 +304,9 @@ class QQBotTarget:
         payload = self._special_payload(n) or {}
         md = payload.get("markdown")
         out = {
-            "kind": "ark" if payload.get("ark") else ("raw_qq" if payload.get("raw_qq") else "markdown"),
-            "text": ((md.get("content") if isinstance(md, dict) else "") or "[卡片消息]"),
+            "kind": "raw_qq" if n.raw_qq else ("ark" if n.ark else "markdown"),
+            "text": str((md.get("content") if isinstance(md, dict) else "")
+                        or payload.get("content") or "[卡片消息]"),
             "msg_id": "",
         }
 
@@ -303,7 +346,7 @@ class QQBotTarget:
                 detail = f"special http {r.status_code}: {r.text[:200]}"
                 # 无 markdown/键盘权限：仅 markdown 路径降级纯文本（ark/raw_qq 无正文可降）
                 if out["kind"] == "markdown" and _looks_like_md_perm(r.status_code, r.text):
-                    return await self._send_text(n)
+                    return await self._md_text_fallback(n)
                 return done(fail(self.id, r.status_code, detail, retryable=False))
             try:
                 body = r.json()
@@ -317,7 +360,7 @@ class QQBotTarget:
             msg = body.get("message") or json.dumps(body, ensure_ascii=False)[:200]
             # 失败也常是 HTTP 200 + body.code；仅 markdown 路径降级纯文本
             if out["kind"] == "markdown" and _looks_like_md_perm(400, msg):
-                return await self._send_text(n)
+                return await self._md_text_fallback(n)
             return done(fail(self.id, code, msg,
                              retryable=code in QQ_RETRYABLE_CODES,
                              elapsed_ms=int((time.monotonic() - t0) * 1000)))
@@ -610,7 +653,9 @@ class QQBotTarget:
             )
         return done(fail(self.id, 0, "unreachable"))
 
-    async def _send_text(self, n: Notification) -> SendResult:
+    async def _send_text(self, n: Notification, raw_text: str | None = None) -> SendResult:
+        """纯文本发送。raw_text 给定时无视模板与 cfg.msg_type，恒以 msg_type=0 发该文本
+       （markdown 降级用：目标配成 msg_type=2 也不能再发一次刚失败的 markdown）。"""
         t0 = time.monotonic()
         out = {"msg_id": "", "text": ""}  # 出站观察者取值
 
@@ -636,7 +681,7 @@ class QQBotTarget:
                 return done(fail(self.id, 0, f"token request failed: {e!r}", retryable=True))
 
             try:
-                payload = self._payload(n)
+                payload = self._payload(n) if raw_text is None else {"msg_type": 0, "content": raw_text}
                 _md = payload.get("markdown")
                 out["text"] = str(payload.get("content")
                                   or (_md.get("content") if isinstance(_md, dict) else _md) or "")

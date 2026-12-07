@@ -314,13 +314,14 @@ async def main() -> int:
         from _hmac import sig_query
 
         n_preps = len(STATE["preps"])
+        # 消息基线必须在发送前取：等「上传预备出现」时媒体/文本可能已投递，取晚会永远凑不齐 +2
+        n_msg7 = len(STATE["messages"])
         ws_query = urlencode(sig_query("GET", "/ws", SECRET, key_id=KEY_ID))
         async with websockets.connect(f"ws://127.0.0.1:{PORT}/ws?route=recv&{ws_query}") as ws:
             await ws.send(json.dumps({"title": "WS url", "file": {"url": f"{QQ_BASE}/dl/doc1"}}, ensure_ascii=False))
             reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
         check(reply.get("ok") is True or "event_id" in reply, f"WS 回执 (实际 {str(reply)[:120]})")
         check(await wait_until(lambda: len(STATE["preps"]) >= n_preps + 1), "url 经 WS 亦触发代下载上传")
-        n_msg7 = len(STATE["messages"])
         check(await wait_until(lambda: len(STATE["messages"]) >= n_msg7 + 2, timeout=25.0), "WS 消息（文本+媒体）全部投递")
 
         print("\n[8] markdown + keyboard（msg_type=2 组合，不重复发文本）")

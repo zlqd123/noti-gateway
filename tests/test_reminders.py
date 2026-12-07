@@ -587,7 +587,8 @@ async def session_and_scheduler_checks(check, tmp: Path) -> None:
     from noti_gateway.plugins.agents import AgentProcessor
     from noti_gateway.config import AgentsCfg
 
-    cfg = AgentsCfg(sources=["zcode"], quiet_hours="23:00-07:30", quiet_levels=["info"],
+    # 模板用例不设静默时段：真实时钟落在窗口内时 info 级会被丢弃（晚间跑必挂）
+    cfg = AgentsCfg(sources=["zcode"], quiet_hours="", quiet_levels=["info"],
                     templates={"zcode": "🛠 {{ title }}\n{{ body }}"})
     proc = AgentProcessor(cfg, hub=None)
     base = Notification(source="zcode", level="info", title="构建完成", body="耗时 3m")
@@ -655,11 +656,14 @@ async def e2e_checks(check, base: str, tmp: Path) -> None:
 
         ok = await wait_for(lambda: mock_state["sends"] >= 1, 8)
         check(ok, "2 秒后 mock QQ 收到投递")
-        content = str(mock_state["last_body"].get("content", ""))
-        check("喝水提醒" in content, "正文含标题")
-        check("remind" in content, "来源标记 remind")
-        check("提醒#1" in content and "设于" in content and "2秒后" in content,
-              "投递正文含编号/规则/设于脚注")
+        payload = mock_state["last_body"]
+        content = str((payload.get("markdown") or {}).get("content", ""))
+        check(payload.get("msg_type") == 2 and "\n\n# 喝水提醒\n\n" in content,
+              "正式提醒以 Markdown 卡投递且任务标题为大字")
+        check(content.startswith("# ⏰ 提醒 🔔 "), "提醒频道与到期状态标记")
+        check("编号：\\#1" in content and "设于" in content and "2秒后" in content
+              and "到期时间：" in content and "取消方式：\\#取消 1" in content,
+              "投递卡片保留编号、规则、日期与取消提示")
 
         r = await c.get(f"{base}/schedule?state=done",
                         headers=sign_headers("GET", "/schedule", b"", SECRET))

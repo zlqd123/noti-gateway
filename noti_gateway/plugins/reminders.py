@@ -1004,8 +1004,18 @@ class RemindersPlugin:
         # 脚注：编号 + 规则 + 设置日，方便对着消息直接「#取消 N」
         footer = f"⏰ 提醒#{rid} · {r['human']} · 设于{fmt_day(r['created_at'])}"
         body = f"{body}\n{footer}" if body else footer
+        from ._cards import card_plain_text, two_heading_card
+
+        details = r["body"] or ""
+        if late > 60:
+            details += ("\n" if details else "") + note
+        schedule = (f"到期时间：{fmt_ts(r['next_at'])}\n重复：{r['human']}\n"
+                    f"编号：#{rid} · 设于：{fmt_day(r['created_at'])}\n\n取消方式：#取消 {rid}")
+        content = (details + "\n\n" if details else "") + schedule
         n = Notification(
             source=self.cfg.source, level="info", title=r["title"], body=body,
+            markdown={"content": two_heading_card("⏰", "提醒", "🔔", r["title"],
+                                                  card_plain_text(content))},
             meta={"via": "reminder", "reminder_id": rid, "rule": r["human"]},
         )
         try:
@@ -1103,13 +1113,19 @@ class RemindersPlugin:
         except ValueError as e:
             return f"❌ {e}"
         log.info("reminder #%d created via qq rule=%s", row["id"], row["human"])
-        return (
+        from ._cards import CardReply, card_plain_text, two_heading_card
+
+        plain = (
             f"✅ 已添加 #{row['id']}\n"
             f"内容：{title}\n"
             f"规则：{row['human']}\n"
             f"设于：{fmt_day(row['created_at'])}\n"
-            f"下次：{fmt_ts(row['next_at'])}"
+            f"下次：{fmt_ts(row['next_at'])}\n\n取消方式：#取消 {row['id']}"
         )
+        details = (f"事项：{title}\n时间：{fmt_ts(row['next_at'])}\n重复：{row['human']}\n"
+                   f"编号：#{row['id']}\n设于：{fmt_day(row['created_at'])}\n\n取消方式：#取消 {row['id']}")
+        return CardReply(plain, two_heading_card("⏰", "提醒", "✅", "提醒已安排",
+                                                  card_plain_text(details)))
 
     async def _cancel(self, rid: int) -> str:
         row = await asyncio.to_thread(self.store.cancel, rid)

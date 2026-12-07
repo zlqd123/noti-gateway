@@ -1,16 +1,78 @@
 /* WebChat 消息面板前端逻辑 */
 
-const API = "/webchat/api";
+const GATE_WEBCHAT = location.pathname.startsWith("/gate/webchat");
+const API = GATE_WEBCHAT ? "/gate/webchat/api" : "/webchat/api";
+const WS_PATH = GATE_WEBCHAT ? "/gate/webchat/ws" : "/webchat/ws";
+const AUTH_API = "/gate/api";
+const SESSION_STORAGE_KEY = "noti_gate_session_v1";
 const $ = (sel) => document.querySelector(sel);
 const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-// 会话仅存内存：刷新/关闭页面即失效，每次打开网页都需重新验证 TOTP
-let token = "";
-localStorage.removeItem("webchat_session");
-sessionStorage.removeItem("webchat_session");
-let aliases = JSON.parse(localStorage.getItem("webchat_aliases") || "{}");
+// 总览与子页面共享当前标签页会话；截止时间来自令牌签发时间，永不滑动。
+let authenticated = false;
+let sessionToken = "";
+let sessionDeadline = 0;
+let sessionTimer = null;
+const mediaUrls = new Set();
+const mediaCache = new Map();
+function tokenDeadline(token, expiresIn = 10800) {
+  const issued = Number(String(token).split(".", 1)[0]);
+  if (!Number.isSafeInteger(issued) || issued <= 0) throw new Error("会话令牌格式无效");
+  return Math.min(Date.now() + Math.min(Number(expiresIn), 10800) * 1000, issued * 1000 + 10800000);
+}
+function armSessionTimer() {
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(() => showTokenOverlay("登录已满 3 小时，请重新输入动态码"), Math.max(0, sessionDeadline - Date.now()));
+}
+function checkDeadline() {
+  if (sessionToken && Date.now() >= sessionDeadline) showTokenOverlay("登录已满 3 小时，请重新输入动态码");
+}
+function rememberSession(data) {
+  if (!data.token || !(Number(data.expires_in) > 0)) throw new Error("登录响应不完整");
+  sessionToken = data.token;
+  sessionDeadline = tokenDeadline(sessionToken, data.expires_in);
+  if (Date.now() >= sessionDeadline) throw new Error("会话令牌已过期，请重新验证");
+  try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ version: 1, token: sessionToken, expiresAt: sessionDeadline })); } catch { /* 存储不可用时仅当前文档有效。 */ }
+  armSessionTimer();
+}
+function restoreSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SESSION_STORAGE_KEY) || "null");
+    if (!saved || saved.version !== 1 || typeof saved.token !== "string") return false;
+    sessionToken = saved.token;
+    sessionDeadline = tokenDeadline(sessionToken);
+    if (Number.isFinite(saved.expiresAt)) sessionDeadline = Math.min(sessionDeadline, saved.expiresAt);
+    if (Date.now() >= sessionDeadline) {
+      sessionStorage.removeItem(SESSION_STORAGE_KEY); sessionToken = ""; sessionDeadline = 0;
+      return false;
+    }
+    armSessionTimer();
+    return true;
+  } catch {
+    try { sessionStorage.removeItem(SESSION_STORAGE_KEY); } catch { /* 存储可能被禁用。 */ }
+    sessionToken = ""; sessionDeadline = 0;
+    return false;
+  }
+}
+let sessionEpoch = 0;
+let authChannel = null;
+try {
+  authChannel = new BroadcastChannel("noti-gate-auth");
+  authChannel.onmessage = (event) => { if (event.data?.type === "logout") showTokenOverlay("已在另一个页面退出登录"); };
+} catch { /* 不支持跨标签页通知时，每次请求仍验证内存令牌。 */ }
+for (const name of ["localStorage", "sessionStorage"]) {
+  try { window[name].removeItem("webchat_session"); } catch { /* 浏览器可禁用存储。 */ }
+}
+let aliases = {};
+try {
+  const saved = JSON.parse(localStorage.getItem("webchat_aliases") || "{}");
+  if (saved && typeof saved === "object" && !Array.isArray(saved)) aliases = saved;
+} catch { /* 损坏或被禁用的本地别名不应阻止登录。 */ }
+function saveAliases() {
+  try { localStorage.setItem("webchat_aliases", JSON.stringify(aliases)); } catch { /* 仍保留内存别名。 */ }
+}
 let chats = [];
 let current = null;          // 当前会话 key
 let currentMsgs = [];        // 当前会话内存中的消息
@@ -21,6 +83,7 @@ let unread = {};             // chat -> 未读数（仅本地）
 let replyTarget = null;      // {msg_id, user, nickname, text}
 let ws = null;
 let wsRetry = 0;
+let wsRetryTimer = null;
 let botOnline = null;
 let pendingFile = null;      // 待发送附件
 let pendingFileUrl = null;
@@ -53,7 +116,40 @@ function avatarColor(str) {
 function shortId(s) { return String(s || "").slice(0, 10); }
 function avatarSrc(rel) {
   if (!rel) return "";
-  return rel + (rel.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+  try {
+    const url = new URL(rel, location.origin);
+    if (url.origin !== location.origin || !/^\/(?:gate\/)?webchat\/api\/media$/.test(url.pathname)) return "";
+    url.searchParams.delete("token");
+    return url.pathname + url.search;
+  } catch { return ""; }
+}
+async function loadProtectedImage(image, rel) {
+  const path = avatarSrc(rel), ownEpoch = sessionEpoch;
+  if (!path || !sessionToken) return;
+  let pending = mediaCache.get(path);
+  if (!pending) {
+    pending = (async () => {
+      const response = await fetch(path, { headers: { "X-Webchat-Token": sessionToken }, credentials: "omit", cache: "no-store" });
+      if (ownEpoch !== sessionEpoch) return "";
+      if (response.status === 401) { showTokenOverlay("会话已过期，请重新登录"); return ""; }
+      if (!response.ok) throw new Error("图片不可用");
+      const blob = await response.blob();
+      if (ownEpoch !== sessionEpoch) return "";
+      if (!blob.type.startsWith("image/")) throw new Error("图片格式不支持");
+      const url = URL.createObjectURL(blob); mediaUrls.add(url); return url;
+    })();
+    mediaCache.set(path, pending);
+  }
+  try {
+    const url = await pending;
+    if (url && ownEpoch === sessionEpoch) image.src = url;
+  } catch {
+    mediaCache.delete(path);
+    if (ownEpoch === sessionEpoch) image.dispatchEvent(new Event("error"));
+  }
+}
+function hydrateMedia(root) {
+  root.querySelectorAll("img[data-media-src]").forEach((image) => { loadProtectedImage(image, image.dataset.mediaSrc); });
 }
 function displayName(chat, type, name) {
   // 用户手动改的别名优先，其次官方群名/资料用户名，最后 openid 短格式
@@ -108,6 +204,32 @@ function renderText(text) {
   return html;
 }
 
+// 出站 markdown 卡片的展示层还原（网关 MD 卡片：加粗标题 / 正文 / > 字段 / *页脚*）。
+// 先整体转义再识别标记，只处理最常见的行首与行内语法；空行转成段间距。
+function renderMd(text) {
+  const inline = (t) => escapeHtml(t)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/~~(.+?)~~/g, "<del>$1</del>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/(^|[^*\w])\*([^*]+)\*(?![\w*])/g, "$1<em>$2</em>");
+  const blocks = [];
+  let gap = false;
+  for (const raw of String(text || "").split("\n")) {
+    const line = raw.trim();
+    if (!line) { gap = true; continue; }
+    let cls = "";
+    let body = line;
+    let m;
+    if ((m = line.match(/^#{1,6}\s+(.*)$/))) { cls = "md-h"; body = m[1]; }
+    else if ((m = line.match(/^>\s?(.*)$/))) { cls = "md-quote"; body = m[1]; }
+    else if ((m = line.match(/^[-*+]\s+(.*)$/))) { cls = "md-li"; body = "\u2022 " + m[1]; }
+    const classes = [cls, gap && "md-gap"].filter(Boolean).join(" ");
+    blocks.push(`<div${classes ? ' class="' + classes + '"' : ""}>${inline(body)}</div>`);
+    gap = false;
+  }
+  return `<div class="md-body">${blocks.join("")}</div>`;
+}
+
 function openMentionPopup() {
   const popup = $("#mentionPopup");
   const entries = Object.entries(memberMap);
@@ -148,17 +270,26 @@ function insertMentionToken(id) {
 /* -------------------------------------------------------------- API */
 
 async function api(path, opts = {}) {
+  checkDeadline();
+  if (!sessionToken) throw new Error("unauthorized");
+  const ownEpoch = sessionEpoch;
   const resp = await fetch(API + path, {
     ...opts,
+    credentials: "omit",
+    cache: "no-store",
     headers: {
       "Content-Type": "application/json",
-      "X-Webchat-Token": token,
+      "X-Webchat-Token": sessionToken,
       ...(opts.headers || {}),
     },
   });
-  if (resp.status === 401) { showTokenOverlay("访问令牌不正确"); throw new Error("unauthorized"); }
-  if (resp.status === 403) { showTokenOverlay("跨站请求被拒绝"); throw new Error("forbidden"); }
-  return resp.json();
+  if (ownEpoch !== sessionEpoch) throw Object.assign(new Error("stale"), { stale: true });
+  if (resp.status === 401) { showTokenOverlay("会话已过期，请重新登录"); throw new Error("unauthorized"); }
+  if (resp.status === 403) { setStatus("跨站请求被拒绝，请从同源入口重试", "err"); throw new Error("forbidden"); }
+  const data = await resp.json().catch(() => ({}));
+  if (ownEpoch !== sessionEpoch) throw Object.assign(new Error("stale"), { stale: true });
+  if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : `请求失败（${resp.status}）`);
+  return data;
 }
 
 /* -------------------------------------------------------------- 侧栏 */
@@ -191,7 +322,7 @@ function renderChatList() {
     const n = unread[c.chat] || 0;
     const av = (c.avatar || (c.type === "friend" && profiles[c.chat.slice(7)]?.avatar) || "");
     const avHtml = av
-      ? `<img class="avatar-img" src="${escapeHtml(avatarSrc(av))}" alt="" onerror="this.remove()">`
+      ? `<img class="avatar-img" data-media-src="${escapeHtml(avatarSrc(av))}" alt="" onerror="this.remove()">`
       : escapeHtml(name.slice(0, 1));
     div.innerHTML = `
       <div class="chat-avatar" style="background:${avatarColor(c.chat)}">${avHtml}</div>
@@ -208,12 +339,13 @@ function renderChatList() {
       if (input === null) return;
       if (input.trim()) aliases[c.chat] = input.trim();
       else delete aliases[c.chat];
-      localStorage.setItem("webchat_aliases", JSON.stringify(aliases));
+      saveAliases();
       renderChatList();
       if (c.chat === current) renderChatHead();
     });
-    div.addEventListener("click", () => openChat(c.chat));
+    div.addEventListener("click", () => openChat(c.chat).catch((err) => { if (authenticated) setStatus("加载会话失败：" + err.message, "err"); }));
     list.appendChild(div);
+    hydrateMedia(div);
   }
 }
 
@@ -255,6 +387,13 @@ async function warmProfile(openid) {
   } catch { /* 静默：面板资料是增强信息，失败不影响主功能 */ }
 }
 
+function proactiveBadge(profile) {
+  if (!profile || typeof profile.allow_proactive_msg !== "boolean") return "";
+  return profile.allow_proactive_msg
+    ? " · ✅ 主动消息：允许"
+    : " · ⚠️ 主动消息受限（被动回复窗口外发不出）";
+}
+
 function renderChatHead(chatInfo) {
   const headAv = $("#headAvatar");
   if (!current) { $("#chatTitle").textContent = "选择一个会话"; $("#chatSub").textContent = ""; $("#renameBtn").hidden = true; headAv.hidden = true; return; }
@@ -264,9 +403,9 @@ function renderChatHead(chatInfo) {
   const p = type === "friend" ? profiles[current.slice(7)] : null;
   let sub = `${typeText} · ${current}`;
   if (p && p.username) sub = `${typeText} · ${p.username}`;
-  if (p && p.allow_proactive_msg === false) sub += " · ⚠️ 主动消息受限（被动回复窗口外发不出）";
+  sub += proactiveBadge(p);
   $("#chatSub").textContent = sub;
-  if (p && p.avatar) { headAv.src = avatarSrc(p.avatar); headAv.hidden = false; }
+  if (p && p.avatar) { loadProtectedImage(headAv, p.avatar); headAv.hidden = false; }
   else headAv.hidden = true;
   $("#renameBtn").hidden = false;
 }
@@ -341,13 +480,17 @@ function renderMsg(m) {
   const meta = `${escapeHtml(who)} · ${fmtTime(m.ts)}` +
     (m.msg_id ? `<span class="msg-id">#${escapeHtml(shortId(m.msg_id))}</span>` : "");
   const replyFlag = out && m.reply_to ? `<div class="reply-flag">↩ 被动回复</div>` : "";
+  // 出站卡片按 markdown 还原展示；其余（用户消息、纯文本）保持原样
+  const content = out && m.kind === "markdown"
+    ? renderMd(m.text || "")
+    : renderText(m.text || "");
   const p = !out && m.user ? profiles[m.user] : null;
-  const inAv = p && p.avatar ? `<img class="avatar-img" src="${escapeHtml(avatarSrc(p.avatar))}" alt="" onerror="this.remove()">` : escapeHtml(who.slice(0, 1));
+  const inAv = p && p.avatar ? `<img class="avatar-img" data-media-src="${escapeHtml(avatarSrc(p.avatar))}" alt="" onerror="this.remove()">` : escapeHtml(who.slice(0, 1));
   div.innerHTML = `
     <div class="msg-avatar" style="background:${avatarColor(out ? "bot" : m.user)}">${out ? "机" : inAv}</div>
     <div class="msg-body">
       <div class="msg-meta">${meta}</div>
-      <div class="bubble">${replyFlag}${renderText(m.text || "")}</div>
+      <div class="bubble">${replyFlag}${content}</div>
     </div>`;
   // 图片：附件 URL + 文本内嵌 URL 合并去重，经面板代理展示（本地转存优先）
   const urls = [...new Set([...(m.media_urls || []), ...extractImageUrls(m.text || "")])];
@@ -357,7 +500,7 @@ function renderMsg(m) {
     for (const u of urls) {
       const img = document.createElement("img");
       img.className = "msg-img";
-      img.src = `${API}/media?token=${encodeURIComponent(token)}&u=${encodeURIComponent(u)}`;
+      loadProtectedImage(img, `${API}/media?u=${encodeURIComponent(u)}`);
       img.loading = "lazy";
       img.alt = "[图片]";
       img.title = "点击查看原图";
@@ -368,7 +511,7 @@ function renderMsg(m) {
         img.replaceWith(ph);
       });
       img.addEventListener("click", () =>
-        window.open(`${API}/media?token=${encodeURIComponent(token)}&u=${encodeURIComponent(u)}`, "_blank"));
+        { if (img.src.startsWith("blob:")) window.open(img.src, "_blank", "noopener,noreferrer"); });
       mediaBox.appendChild(img);
     }
     div.querySelector(".msg-body").appendChild(mediaBox);
@@ -392,6 +535,7 @@ function renderMsg(m) {
     actions.appendChild(btn);
   }
   div.querySelector(".msg-body").appendChild(actions);
+  hydrateMedia(div);
   return div;
 }
 
@@ -461,7 +605,7 @@ function updateModeUI() {
 
 // 发送按钮状态由内容驱动：有会话且有文本/附件才可点
 function updateSendBtn() {
-  $("#sendBtn").disabled = sending || !current ||
+  $("#sendBtn").disabled = !authenticated || sending || !current ||
     (!pendingFile && !$("#input").value.trim());
 }
 
@@ -491,7 +635,7 @@ function setPendingFile(file) {
 }
 
 async function sendMedia() {
-  if (!pendingFile || !current) return;
+  if (!authenticated || !pendingFile || !current || sending) return;
   const active = currentMode() === "active";
   let replyMsgId = null;
   if (!active) {
@@ -501,6 +645,9 @@ async function sendMedia() {
     }
     replyMsgId = replyTarget.msg_id;
   }
+  checkDeadline();
+  if (!sessionToken) return;
+  const uploadEpoch = sessionEpoch;
   const fd = new FormData();
   fd.append("chat", current);
   fd.append("file", pendingFile);
@@ -513,9 +660,11 @@ async function sendMedia() {
   try {
     const resp = await fetch(API + "/send_media", {
       method: "POST",
-      headers: { "X-Webchat-Token": token },
+      credentials: "omit",
+      headers: { "X-Webchat-Token": sessionToken },
       body: fd,
     });
+    if (uploadEpoch !== sessionEpoch) return;
     if (resp.status === 401) { showTokenOverlay("会话已过期，请重新登录"); return; }
     const data = await resp.json().catch(() => ({}));
     if (data.ok) {
@@ -539,7 +688,7 @@ async function send() {
   if (pendingFile) return sendMedia();
   const input = $("#input");
   const text = input.value.trim();
-  if (!text || !current || sending) return;
+  if (!authenticated || !text || !current || sending) return;
   const active = currentMode() === "active";
   let replyMsgId = null;
   if (!active) {
@@ -566,7 +715,7 @@ async function send() {
       toast(`发送失败：${resp.error || "未知错误"}`, "err");
     }
   } catch (err) {
-    if (err.message !== "unauthorized" && err.message !== "forbidden") {
+    if (err.message !== "unauthorized" && err.message !== "forbidden" && !err.stale) {
       setStatus("网络错误：" + err.message, "err");
     }
   } finally {
@@ -578,33 +727,61 @@ async function send() {
 
 /* -------------------------------------------------------------- WebSocket */
 
-function connectWS() {
-  if (!token) return;
-  // 重复登录时避免叠加旧连接；先摘掉旧 onclose 防止触发重连定时器
+function disconnectWS() {
+  clearTimeout(wsRetryTimer);
+  wsRetryTimer = null;
   if (ws) {
     ws.onclose = null;
-    try { ws.close(); } catch { /* 已关闭则忽略 */ }
+    ws.onerror = null;
+    try { ws.close(); } catch { /* 已关闭则忽略。 */ }
+    ws = null;
   }
+}
+
+function connectWS() {
+  if (!authenticated) return;
+  // 子协议携带当前文档令牌，避免凭据出现在 URL 和访问日志中。
+  checkDeadline();
+  if (!sessionToken) return;
+  disconnectWS();
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/webchat/ws?token=${encodeURIComponent(token)}`);
-  ws.onopen = () => {
+  const connectionEpoch = sessionEpoch;
+  const connectionToken = sessionToken;
+  const connection = new WebSocket(`${proto}://${location.host}${WS_PATH}`, ["noti-gate", connectionToken]);
+  ws = connection;
+  connection.onopen = () => {
+    if (!authenticated || ws !== connection) return;
     wsRetry = 0;
     setBotStatus(botOnline);
-    if (current) { reloadHistory(); }
-    fetchChats();
+    if (current) reloadHistory().catch((err) => { if (!err.stale && connectionEpoch === sessionEpoch) setStatus("刷新历史失败：" + err.message, "err"); });
+    fetchChats().catch((err) => { if (!err.stale && connectionEpoch === sessionEpoch) setStatus("刷新会话失败：" + err.message, "err"); });
   };
-  ws.onmessage = (ev) => {
+  connection.onmessage = (ev) => {
+    if (!authenticated || ws !== connection) return;
     let record;
     try { record = JSON.parse(ev.data); } catch { return; }
     handleRecord(record);
   };
-  ws.onclose = () => {
+  connection.onclose = (event) => {
+    if (!authenticated || ws !== connection) return;
+    if (event.code === 4401) { showTokenOverlay("会话已过期，请重新登录"); return; }
+    ws = null;
     setBotStatus(null);
     const delay = Math.min(1000 * 2 ** wsRetry, 15000);
     wsRetry += 1;
-    setTimeout(connectWS, delay);
+    wsRetryTimer = setTimeout(async () => {
+      if (!authenticated || connectionEpoch !== sessionEpoch || connectionToken !== sessionToken) return;
+      try {
+        checkDeadline();
+        if (!sessionToken) return;
+        const response = await fetch(AUTH_API + "/session", { headers: { "X-Webchat-Token": connectionToken }, credentials: "omit", cache: "no-store" });
+        if (connectionEpoch !== sessionEpoch || connectionToken !== sessionToken) return;
+        if (response.status === 401) { showTokenOverlay("会话已过期，请重新登录"); return; }
+      } catch { /* 网络恢复后继续按退避重连。 */ }
+      if (connectionEpoch === sessionEpoch && connectionToken === sessionToken && authenticated) connectWS();
+    }, delay);
   };
-  ws.onerror = () => ws.close();
+  connection.onerror = () => connection.close();
 }
 
 function handleRecord(record) {
@@ -642,7 +819,7 @@ function handleRecord(record) {
     chats.sort((a, b) => (b.last_ts || 0) - (a.last_ts || 0));
     renderChatList();
   } else {
-    fetchChats();
+    fetchChats().catch((error) => { if (!error.stale && authenticated) setStatus("刷新会话失败：" + error.message, "err"); });
   }
 }
 
@@ -653,28 +830,71 @@ function setBotStatus(online) {
   sub.textContent = online ? "机器人在线" : online === false ? "机器人离线" : "正在连接机器人…";
 }
 
-/* -------------------------------------------------------------- 令牌 */
+/* -------------------------------------------------------------- 登录会话 */
 
-function showTokenOverlay(errText = "") {
+function showTokenOverlay(errText = "", clearStored = true) {
+  sessionEpoch += 1;
+  authenticated = false;
+  if (clearStored) {
+    sessionToken = ""; sessionDeadline = 0;
+    clearTimeout(sessionTimer); sessionTimer = null;
+    try { sessionStorage.removeItem(SESSION_STORAGE_KEY); } catch { /* 浏览器可禁用存储。 */ }
+  }
+  for (const url of mediaUrls) URL.revokeObjectURL(url);
+  mediaUrls.clear(); mediaCache.clear();
+  disconnectWS();
+  chats = []; current = null; currentMsgs = []; profiles = {}; unread = {}; memberMap = {};
+  replyTarget = null; hasMore = false; oldestSeq = null;
+  setPendingFile(null);
+  $("#chatList").replaceChildren();
+  $("#msgList").replaceChildren();
+  $("#input").value = "";
+  $("#toasts").replaceChildren();
+  closeMentionPopup();
+  setStatus("");
+  setBotStatus(null);
+  $("#loadMoreWrap").hidden = true;
+  $("#logout").disabled = true;
   $("#tokenOverlay").hidden = false;
   $("#tokenErr").textContent = errText;
-  if (!errText) $("#tokenInput").value = "";
+  $("#tokenInput").disabled = false;
+  $("#tokenSave").hidden = false;
+  $("#tokenSave").disabled = false;
+  $("#tokenSave").textContent = "登 录";
+  $("#tokenInput").value = "";
+  $("#sessionRetry").hidden = clearStored;
+  renderChatHead(); updateModeUI(); updateTitle();
   $("#tokenInput").focus();
 }
 
-async function tryLogin(code) {
-  const resp = await fetch(API + "/login", {
+async function tryLogin(code, attempt) {
+  const ownEpoch = sessionEpoch;
+  const resp = await fetch(AUTH_API + "/login", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code }),
+    signal: attempt.controller.signal,
   });
   const data = await resp.json().catch(() => ({}));
-  if (data.ok) {
-    token = data.token;  // 仅存内存，刷新即失效
+  if (ownEpoch !== sessionEpoch || !attempt.current()) return false;
+  if (resp.ok && data.ok) {
+    rememberSession(data);
+    authenticated = true;
     return true;
   }
-  $("#tokenErr").textContent = data.error || "登录失败";
+  if (attempt.manual) $("#tokenErr").textContent = data.error || data.detail || "登录失败";
   return false;
+}
+
+function logout() {
+  const oldToken = sessionToken;
+  showTokenOverlay("已退出登录");
+  authChannel?.postMessage({ type: "logout" });
+  // End local authentication immediately, even when the gateway cannot be reached.
+  void fetch(AUTH_API + "/logout", {
+    method: "POST", headers: { "X-Webchat-Token": oldToken }, credentials: "same-origin",
+  }).catch(() => {});
 }
 
 /* -------------------------------------------------------------- 输入框 */
@@ -740,50 +960,143 @@ function bindEvents() {
     if (input === null) return;
     if (input.trim()) aliases[current] = input.trim();
     else delete aliases[current];
-    localStorage.setItem("webchat_aliases", JSON.stringify(aliases));
+    saveAliases();
     renderChatList();
     renderChatHead(chats.find((c) => c.chat === current));
   });
-  $("#resetToken").addEventListener("click", (e) => {
-    e.preventDefault();
-    token = "";
-    showTokenOverlay();
-  });
-  $("#tokenSave").addEventListener("click", async () => {
+  $("#resetToken").addEventListener("click", (e) => { e.preventDefault(); if (authenticated) logout(); });
+  $("#logout").addEventListener("click", logout);
+  $("#sessionRetry").addEventListener("click", checkSession);
+  let autoLoginAttempt = "";
+  let autoLoginEpoch = -1;
+  let loginAttempt = null;
+  function resetLoginButton() {
+    $("#tokenSave").disabled = false; $("#tokenSave").textContent = "登 录";
+  }
+  async function submitToken(silent = false) {
     const value = $("#tokenInput").value.trim();
-    if (!value) { $("#tokenErr").textContent = "请输入 6 位动态码"; return; }
-    // 登录成功后原地进入面板：页面不能刷新，否则内存会话会被清掉
-    if (await tryLogin(value)) {
-      $("#tokenOverlay").hidden = true;
-      $("#tokenErr").textContent = "";
-      await enterPanel();
+    if (!/^\d{6}$/.test(value)) {
+      if (!silent) $("#tokenErr").textContent = "请输入 6 位数字动态码";
+      return;
     }
-  });
+    if (loginAttempt?.code === value && loginAttempt.epoch === sessionEpoch) {
+      if (!silent) {
+        loginAttempt.manual = true;
+        $("#tokenSave").disabled = true; $("#tokenSave").textContent = "正在验证…";
+        $("#tokenErr").textContent = "";
+      }
+      return;
+    }
+    loginAttempt?.controller.abort();
+    const attempt = { code: value, manual: !silent, epoch: sessionEpoch, controller: new AbortController() };
+    attempt.current = () => loginAttempt === attempt && attempt.epoch === sessionEpoch && $("#tokenInput").value.trim() === value;
+    loginAttempt = attempt;
+    if (attempt.manual) {
+      $("#tokenSave").disabled = true; $("#tokenSave").textContent = "正在验证…";
+      $("#tokenErr").textContent = "";
+    }
+    try {
+      if (await tryLogin(value, attempt)) {
+        $("#tokenOverlay").hidden = true;
+        $("#tokenInput").value = "";
+        await enterPanel();
+      }
+    } catch {
+      if (attempt.current() && attempt.manual) $("#tokenErr").textContent = "无法连接网关，请检查网络后重试";
+    } finally {
+      if (loginAttempt === attempt) { loginAttempt = null; resetLoginButton(); }
+    }
+  }
+  function onCodeInput() {
+    const value = $("#tokenInput").value.trim();
+    if (loginAttempt && loginAttempt.code !== value) {
+      loginAttempt.controller.abort(); loginAttempt = null; resetLoginButton();
+    }
+    if (!/^\d{6}$/.test(value)) { autoLoginAttempt = ""; return; }
+    if (value === autoLoginAttempt && autoLoginEpoch === sessionEpoch) return;
+    autoLoginAttempt = value;
+    autoLoginEpoch = sessionEpoch;
+    void submitToken(true);
+  }
+  $("#tokenInput").addEventListener("input", onCodeInput);
+  $("#tokenInput").addEventListener("change", onCodeInput);
+  $("#tokenSave").addEventListener("click", () => { void submitToken(false); });
   $("#tokenInput").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("#tokenSave").click();
+    if (e.key === "Enter") { e.preventDefault(); void submitToken(false); }
   });
   updateSendBtn();
   updateModeUI();
 }
 
+async function checkSession() {
+  if (!sessionToken && !restoreSession()) {
+    showTokenOverlay("请输入动态码；主页面与子页面在本标签页共用验证状态，刷新不会重新验证，单次最长 3 小时");
+    return;
+  }
+  checkDeadline();
+  if (!sessionToken) return;
+  const probeToken = sessionToken;
+  const probeEpoch = ++sessionEpoch;
+  authenticated = false;
+  disconnectWS();
+  $("#tokenOverlay").hidden = false;
+  $("#tokenInput").disabled = true;
+  $("#tokenSave").hidden = true;
+  $("#sessionRetry").hidden = true;
+  $("#tokenErr").textContent = "正在检查本标签页登录状态…";
+  try {
+    const response = await fetch(AUTH_API + "/session", {
+      headers: { "X-Webchat-Token": probeToken }, credentials: "omit", cache: "no-store",
+    });
+    if (probeEpoch !== sessionEpoch || probeToken !== sessionToken) return;
+    if (response.status === 401) { showTokenOverlay("登录已过期，请重新输入动态码"); return; }
+    if (!response.ok) throw new Error("无法确认登录状态");
+    authenticated = true;
+    $("#tokenOverlay").hidden = true;
+    $("#tokenInput").disabled = false;
+    $("#tokenSave").hidden = false;
+    armSessionTimer();
+    await enterPanel();
+  } catch {
+    if (probeEpoch !== sessionEpoch || probeToken !== sessionToken) return;
+    showTokenOverlay("无法连接网关确认登录状态；本标签页会话已保留，请检查网络后重试", false);
+  }
+}
+
 async function boot() {
+  window.addEventListener("pagehide", () => {
+    showTokenOverlay("正在检查本标签页登录状态…", false);
+    sessionToken = ""; sessionDeadline = 0;
+    clearTimeout(sessionTimer); sessionTimer = null;
+    $("#tokenInput").disabled = true;
+    $("#tokenSave").hidden = true;
+  });
+  window.addEventListener("pageshow", (event) => { if (event.persisted) void checkSession(); });
+  document.addEventListener("visibilitychange", checkDeadline);
+  window.addEventListener("focus", checkDeadline);
   bindEvents();
-  if (!token) { showTokenOverlay(); return; }
-  await enterPanel();
+  await checkSession();
 }
 
 // 面板入口：桌面端自动打开最近会话；移动端停留在会话列表
 async function enterPanel() {
+  const entryEpoch = sessionEpoch;
+  const entryToken = sessionToken;
+  $("#logout").disabled = false;
+  wsRetry = 0;
+  updateSendBtn();
   try {
     await fetchChats();
+    if (entryEpoch !== sessionEpoch || entryToken !== sessionToken || !authenticated) return;
     connectWS();
     // 预热好友官方资料（服务端 6h 缓存 + 在飞去重；首轮冷缓存由后台温场）
     for (const c of chats.filter((c) => c.type === "friend").slice(0, 30)) {
       if (!profiles[c.chat.slice(7)]) warmProfile(c.chat.slice(7));
     }
     const desktop = !window.matchMedia("(max-width: 720px)").matches;
-    if (chats.length && desktop) openChat(chats[0].chat);
+    if (chats.length && desktop) await openChat(chats[0].chat);
   } catch (err) {
+    if (err.stale || entryEpoch !== sessionEpoch || entryToken !== sessionToken) return;
     if (err.message === "unauthorized" || err.message === "forbidden") showTokenOverlay();
     else setStatus("加载会话列表失败：" + err.message, "err");
   }

@@ -240,10 +240,41 @@ class WebchatCfg:
     # WebChat 网页消息面板插件：网页实时查看/发送 QQ 单聊消息（迁移自 bison2）
     enabled: bool = False
     totp_secret: str = ""         # TOTP 密钥（Base32，验证器 App 绑定用）；留空自动生成并持久到 data_dir
-    session_days: int = 7         # 登录会话令牌有效期（天）
+    session_days: int = 7         # 兼容旧配置；实际会话强制不超过 3 小时，刷新需重新验证
     max_per_chat: int = 300       # 每会话内存保留条数
     persist: bool = True          # jsonl 落盘（重启恢复最近历史）
     data_dir: str = "webchat"     # 落盘目录（相对运行目录）
+
+
+@dataclass
+class AiCfg:
+    # AI 聊天插件（ai）：QQ 里以 AI / ai 开头提问；多会话 + 预设 + 联网搜索，无 agent。
+    # 供应商无关：任何 OpenAI 兼容的 /chat/completions 接口都能接。
+    enabled: bool = False
+    api_base: str = ""            # 接口根地址（如 https://api.example.com/v1），拼 /chat/completions
+    api_key: str = ""             # Bearer 密钥；留空则不带 Authorization（本地推理服务等）
+    model: str = ""               # 默认模型（可被预设 / 会话配置覆盖）
+    system: str = "你是一个简洁、准确、友好的中文助手。"   # 默认系统提示
+    temperature: float = 0.7
+    top_p: float | None = None
+    max_tokens: int | None = None
+    timeout: float = 90.0         # 单次请求超时秒；须小于 QQ 被动回复窗口（240 秒）
+    hint_seconds: float = 12.0    # 超过这么久还没回，先发一句「还在思考」
+    history_turns: int = 12       # 随请求携带的最近消息条数（用户 + 助手合计）
+    # 准入名单（user_openid）；空 = 无人可用。模型调用有成本，默认不对外放开
+    allow_openids: list[str] = field(default_factory=list)
+    # 预设库：名字 -> {system, model, temperature, top_p, max_tokens, search, extra_body}；
+    # 与内置同名则覆盖，否则新增（内置：通用 / 翻译 / 代码 / 总结）
+    presets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    search: bool = False         # 全局联网默认值；预设或会话可单独关闭
+    # 联网搜索：会话开启搜索时并入请求体；支持 DeepSeek 原生工具或显式 Search/Fetch 模式
+    search_body: dict[str, Any] = field(default_factory=dict)
+    # Browser-only managed catalog; legacy fields above remain QQ's connection.
+    providers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    legacy_models: list[dict[str, str]] = field(default_factory=list)
+    legacy_name: str = "现有连接"
+    default_provider: str = ""
+    default_model: str = ""
 
 
 @dataclass
@@ -264,12 +295,15 @@ class Config:
     reminders: RemindersCfg = field(default_factory=RemindersCfg)
     webchat: WebchatCfg = field(default_factory=WebchatCfg)
     watchdog: WatchdogCfg = field(default_factory=WatchdogCfg)
+    ai: AiCfg = field(default_factory=AiCfg)
     default_route: str = "default"
     # 插件清单：noti_gateway/plugins/ 下不以 _ 开头的模块名。
     # 顺序即事件分发顺序：qqws 持有连接，chatdownload 归档在前，命令类插件在后
     plugins: list[str] = field(default_factory=lambda: ["qqws", "chatdownload", "reminders", "agents"])
     # 多机器人：bots[].targets 已平铺进 targets，此处保留结构用于凭据解析/展示
     bots: list[BotCfg] = field(default_factory=list)
+    # Runtime persistence target selected by NOTI_CONFIG / default search; never expose via API.
+    config_path: str = ""
 
     def target(self, tid: str) -> TargetCfg | None:
         for t in self.targets:
@@ -396,6 +430,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         reminders=_dd(raw.get("reminders"), RemindersCfg),
         webchat=_dd(raw.get("webchat"), WebchatCfg),
         watchdog=_dd(raw.get("watchdog"), WatchdogCfg),
+        ai=_dd(raw.get("ai"), AiCfg),
         default_route=raw.get("default_route", "default"),
         plugins=[str(p) for p in (raw.get("plugins") or ["qqws", "chatdownload", "reminders", "agents"])],
         bots=bots,
@@ -433,9 +468,12 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
             raise SystemExit("chatdownload.enabled=true 需要 qqws 提供事件流（请设置 qqws.enabled=true）")
         if "qqws" not in cfg.plugins:
             raise SystemExit("chatdownload.enabled=true 但 plugins 清单里没有 qqws，归档器将收不到任何消息")
+    if cfg.ai.enabled and "ai" not in cfg.plugins:
+        raise SystemExit("ai.enabled=true 但 plugins 清单里没有 ai，插件不会被加载")
     for r in routes:
         for tid in r.targets:
             if tid not in ids:
                 raise SystemExit(f"route 引用了不存在的 target: {tid}")
 
+    cfg.config_path = str(path.expanduser().resolve())
     return cfg

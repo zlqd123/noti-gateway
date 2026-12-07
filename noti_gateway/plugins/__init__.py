@@ -14,6 +14,7 @@
         声明式指令：按「前缀后的第一个词」匹配，args 为剩余文本；
         args 为空或 帮助/help 时自动回 usage；返回 str 由框架自动发送
         （带被动回复参数），返回 None = 本条不回复
+        aliases=("别名", …) 可选：同一指令的其他触发词（不进 #帮助 总览）
     ctx.event_listeners.append(fn)          async (type, event) -> None，全量网关事件
     ctx.notification_middleware.append(fn)  async (Notification) -> Notification|None，
                                             在 submit 入队前改写/丢弃通知（None=丢弃）
@@ -44,7 +45,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from importlib import import_module
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Sequence
 
 from ._cron import cron_next
 
@@ -84,6 +85,8 @@ class CommandSpec:
     usage: str = ""         # 多行详情（#<name> 帮助 或 #<name> 空参数时返回）
     priority: int = 50      # 小者优先（同名词冲突时）
     handler: C2cHandler = None
+    # 同一指令的其他写法（大小写变体等）：同样能触发，但不进 #帮助 总览
+    aliases: tuple[str, ...] = ()
 
 
 # --------------------------------------------------------------------------
@@ -263,26 +266,31 @@ class PluginCtx:
     # ---------------- 指令注册与匹配 ----------------
 
     def command(self, name: str, desc: str = "", hint: str = "",
-                usage: str = "", priority: int = 50, handler: C2cHandler | None = None):
+                usage: str = "", priority: int = 50, handler: C2cHandler | None = None,
+                aliases: Sequence[str] = ()):
         """声明式指令注册：@ctx.command("提醒", hint=...) 装饰器用法，
-        或 ctx.command("提醒", handler=fn) 直接注册。"""
+        或 ctx.command("提醒", handler=fn) 直接注册。aliases 为同一指令的其他触发词。"""
         if handler is not None:
             self.add_command(name, handler, desc=desc, hint=hint, usage=usage,
-                             priority=priority)
+                             priority=priority, aliases=aliases)
             return handler
 
         def deco(fn: C2cHandler) -> C2cHandler:
-            self.add_command(name, fn, desc=desc, hint=hint, usage=usage, priority=priority)
+            self.add_command(name, fn, desc=desc, hint=hint, usage=usage, priority=priority,
+                             aliases=aliases)
             return fn
         return deco
 
     def add_command(self, name: str, handler: C2cHandler, desc: str = "",
-                    hint: str = "", usage: str = "", priority: int = 50) -> None:
-        for s in self._commands:
-            if s.name == name:
-                raise ValueError(f"指令重复注册: {name}")
+                    hint: str = "", usage: str = "", priority: int = 50,
+                    aliases: Sequence[str] = ()) -> None:
+        aliases = tuple(aliases)
+        taken = {w for s in self._commands for w in (s.name, *s.aliases)}
+        if name in taken or set(aliases) & taken:
+            raise ValueError(f"指令重复注册: {name}")
         self._commands.append(CommandSpec(name=name, desc=desc, hint=hint,
-                                          usage=usage, priority=priority, handler=handler))
+                                          usage=usage, priority=priority, handler=handler,
+                                          aliases=aliases))
         self._commands.sort(key=lambda s: s.priority)
 
     def help_text(self) -> str:
@@ -324,7 +332,13 @@ class PluginCtx:
         passive = self._passive_meta(event)
         if passive:
             meta["passive"] = passive
-        n = Notification(source="bot", level="info", title=title, body=reply, meta=meta)
+        from ._cards import CardReply, ai_text_card
+
+        markdown = reply.markdown if isinstance(reply, CardReply) else None
+        if markdown is None and title.casefold() == "ai":
+            markdown = {"content": ai_text_card(reply)}
+        n = Notification(source="bot", level="info", title=title, body=str(reply),
+                         markdown=markdown, meta=meta)
         try:
             await self.disp.submit(n, wait=False, dedup=False)
         except SubmitError as e:
@@ -373,7 +387,7 @@ class PluginCtx:
     async def _dispatch_command(self, body: str, event: dict) -> None:
         """按「前缀后第一个词」匹配已注册指令，回复由框架统一发送。"""
         first = body.split(maxsplit=1)[0]
-        spec = next((s for s in self._commands if s.name == first), None)
+        spec = next((s for s in self._commands if first == s.name or first in s.aliases), None)
         if spec is None:
             return  # 不是任何已注册指令：静默（消息仍会被归档）
         args = body[len(first):].strip()

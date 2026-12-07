@@ -26,9 +26,26 @@ body {
   background: var(--bg);
   color: var(--text);
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
-#app { display: flex; height: 100vh; }
+#app { display: flex; height: auto; flex: 1; min-height: 0; }
+
+/* Gate 导航保持独立；聊天区及移动端返回行为沿用原布局。 */
+.gate-header { flex: none; display: flex; align-items: center; gap: 24px; min-height: 58px; padding: 9px 18px; border-bottom: 1px solid var(--border); background: var(--bg-side); }
+.gate-brand { color: var(--text); text-decoration: none; font-weight: 650; white-space: nowrap; font-size: 14px; }
+.gate-nav { display: flex; gap: 4px; align-items: center; flex: 1; }
+.gate-nav a { color: var(--text-dim); text-decoration: none; padding: 6px 11px; border-radius: 7px; white-space: nowrap; font-size: 13px; }
+.gate-nav a[aria-current="page"] { color: var(--text); background: var(--accent-soft); }
+.gate-nav a:hover { color: var(--text); background: var(--bg-hover); }
+.gate-logout { color: var(--text-dim); background: none; border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; cursor: pointer; white-space: nowrap; font: inherit; font-size: 12px; }
+.gate-logout:disabled { opacity: .4; cursor: not-allowed; }
+.session-retry { margin-top: 12px; color: var(--text-dim); border: 0; background: none; cursor: pointer; font: inherit; font-size: 12px; }
+.token-save:disabled { opacity: .55; cursor: wait; }
+:focus-visible { outline: 2px solid #9dafff; outline-offset: 3px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; clip: rect(0,0,0,0); overflow: hidden; white-space: nowrap; border: 0; }
+[hidden] { display: none !important; }
 
 /* ---------------------------------------------------------- 侧栏 */
 
@@ -309,7 +326,13 @@ body {
 .back-btn { display: none; }
 
 @media (max-width: 720px) {
-  #app { height: 100vh; height: 100dvh; position: relative; }
+  body { height: 100vh; height: 100dvh; }
+  #app { height: auto; position: relative; }
+  .gate-header { padding: 8px 12px; gap: 8px; flex-wrap: wrap; }
+  .gate-brand { flex: 1; }
+  .gate-nav { order: 3; flex-basis: 100%; justify-content: space-between; }
+  .gate-nav a { padding: 5px 10px; }
+  .gate-logout { margin-left: auto; }
   .sidebar { width: 100%; min-width: 0; border-right: none; }
   .main { display: none; position: absolute; inset: 0; z-index: 10; }
   body.in-chat .sidebar { display: none; }
@@ -318,6 +341,7 @@ body {
   .back-btn { display: inline-block; }
   .chat-head { gap: 10px; }
   .chat-head-title { flex: 1; min-width: 0; }
+  .head-avatar { margin-right: 0; }  /* 移动端由头部 gap 统一控制间距 */
   .chat-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chat-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -348,3 +372,34 @@ body {
 ::-webkit-scrollbar-thumb { background: #333a48; border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: #3f4859; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* 官方资料头像（会话列表 / 聊天头部 / 消息气泡），图片加载失败回退首字母色块 */
+.avatar-img,
+.head-avatar {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+.head-avatar {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  margin-right: 10px;
+}
+/* 标题占满剩余宽度：头部是 space-between 布局，否则头像被甩到栏左边缘、标题悬在中间
+   （移动端媒体查询里原本就有这条，桌面端同样需要） */
+.chat-head-title { flex: 1; min-width: 0; }
+
+/* 出站 markdown 卡片的展示还原（见 app.js renderMd）：行内加粗/斜体/删除线/代码，
+   行首标题/引用/列表，空行转段间距。颜色继承气泡文字色（出站为白底反色）。 */
+.bubble .md-body > div { white-space: pre-wrap; }
+.bubble .md-body > div + div { margin-top: 1px; }
+.bubble .md-body > div.md-gap { margin-top: 7px; }
+.bubble .md-h { font-weight: 700; }
+.bubble .md-quote { opacity: .82; border-left: 2px solid currentColor; padding-left: 8px; }
+.bubble .md-li { padding-left: 2px; }
+.bubble .md-body code {
+  font-family: ui-monospace, Consolas, "Courier New", monospace; font-size: 12.5px; opacity: .92;
+}

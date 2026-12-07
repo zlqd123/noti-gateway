@@ -121,10 +121,67 @@ reminders:
 webchat:
   enabled: false
   totp_secret: ""            # Base32 密钥；留空自动生成（绑定验证器用）
-  session_days: 7            # 登录会话令牌有效期（天）
+  session_days: 7            # 兼容旧配置；实际强制上限 3 小时，同标签页刷新免验证
   max_per_chat: 300          # 每会话内存保留条数
   persist: true              # jsonl 落盘（重启恢复最近历史）
   data_dir: "webchat"        # 落盘目录（相对运行目录）
+
+# Agent 通知处理插件（agents）：静默时段 / per-source 模板 / MD 卡片 / 来源统计
+# plugins 清单加 "agents" 启用。md_card：把 agent 的任务通知自动组装成 QQ markdown
+# 卡片（msg_type=2），客户端不用改；平台不开放 markdown 时发送侧自动降级为纯文本
+agents:
+  enabled: false
+  sources: [zcode, opencode, dsh, workbuddy]
+  quiet_hours: ""            # 静默时段（东八区 HH:MM-HH:MM，可跨午夜如 "23:00-07:30"）；空 = 不静默
+  quiet_levels: [info]       # 静默时段内被丢弃的通知级别
+  templates: {}              # per-source 呈现模板（键为 source 名）
+  md_card: false             # true = 上述来源的通知自动套 markdown 卡片
+  md_card_sources: []        # 卡片适用来源；空 = 同 sources，自定义来源也须加入 sources
+
+# --- AI 聊天（可选）：QQ 里以 AI / ai 开头提问；多会话 / 预设 / 联网搜索，无 agent ---
+# plugins 清单加 "ai" 启用。供应商无关：任何 OpenAI 兼容的 /chat/completions 接口都能接。
+# 准入：allow_openids 之外的用户不触发（模型调用有成本；名单为空 = 无人可用）。
+# 联网搜索：search_body 仅在会话 search 开启时生效；可显式配置 DeepSeek 搜索和抓取。
+# 原生工具 mode: server 由模型决定调用；mode: api 为有界 Search/Fetch + 单次模型请求。
+# 留空 {} 不会增加搜索能力；仅看到「联网：开」不代表接口实际做了检索。
+# ai:
+#   enabled: false
+#   api_base: "https://api.example.com/v1" # 替换为供应商接口根地址；也可直接给完整 /chat/completions
+#   api_key: "<密钥>"                     # Bearer 密钥；留空则不带 Authorization（本地推理服务）
+#   model: "<模型名>"
+#   system: "你是一个简洁、准确、友好的中文助手。先给结论，再给必要说明；不确定时说明，不编造事实、来源或执行结果。"
+#   temperature: 0.7
+#   # top_p: 0.9
+#   # max_tokens: 4096
+#   timeout: 90                # 单次请求超时秒（须小于 QQ 被动回复窗口 240 秒）
+#   hint_seconds: 12           # 超过这么久还没回，先发一句「还在思考」
+#   history_turns: 12          # 随请求携带的最近消息条数（用户 + 助手合计）
+#   allow_openids: ["<你的 user_openid>"]
+#   presets:                   # 本地角色预设；同名覆盖内置；不是 DeepSeek demo 的官方预设
+#     通用:
+#       desc: "简洁问答，先给结论"
+#       system: "你是一个简洁、准确、友好的中文助手。先给结论，再给必要说明；不确定时说明，不编造事实、来源或执行结果。"
+#       temperature: 0.7
+#       search: false
+#     翻译:
+#       desc: "中英互译，保留格式和占位符"
+#       system: "你是专业翻译。中文译为英文，其他语言译为中文；只输出译文。保留原有结构、术语、代码、变量占位符和标签，不添加解释或注音。"
+#       temperature: 0.3
+#       search: false
+#     代码:
+#       desc: "编程问答与可运行示例"
+#       system: "你是资深程序员。先给结论，再给解决问题所需的代码与运行条件；代码块标明语言，说明关键边界与常见问题。不声称执行过未经验证的代码。"
+#       temperature: 0.2
+#       search: false
+#     总结:
+#       desc: "最多五点，保留数字和结论"
+#       system: "将用户提供的内容总结为最多五条要点，保留关键数字、名称、结论和待办事项。忠于原文，不添加原文没有的事实；材料不足时明确说明。"
+#       temperature: 0.3
+#       search: false
+#   search: false              # 全局联网默认值，可由预设/会话覆盖
+#   search_body: {}            # DeepSeek 示例见下：仅配置支持此能力的端点
+#   # search_body:
+#   #   _deepseek_web: {mode: server, search: true, read_url: true, count: 3}
 
 # --- 服务器看门狗（可选）：内存/交换/磁盘/CPU 超阈值告警 + 恢复通知 ---
 # plugins 清单加 "watchdog" 启用；告警经 Dispatcher 投递（复用路由/静默/限流）

@@ -38,7 +38,7 @@ class Dispatcher:
         self.reg = reg
         self.hub = hub  # 可选事件总线：有则向 SSE /stream 订阅者广播
         # 通知中间件：入队前依次调用，可改写通知或返回 None 丢弃（见 plugins.agents）
-        self.middleware = middleware or []
+        self.middleware = middleware if middleware is not None else []
         self.source_limiter = RateLimiter(cfg.limits.per_source_per_minute)
         self.target_limiters: dict[str, RateLimiter] = {
             t.id: RateLimiter(t.limit(cfg.limits.per_target_per_minute), cfg.limits.per_target_per_day)

@@ -15,13 +15,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote, urlparse
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -88,9 +89,63 @@ def _sniff_image(data: bytes) -> str:
         return "image/webp"
     return "application/octet-stream"
 
+# 官方 user_openid 形态；query 参数拼进上游 URL 路径，先在入口卡格式
+_OPENID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+
 # 登录限速：连续失败后锁定一段时间（计数在 PanelCtx 实例里）
 _LOGIN_MAX_FAILS = 5
 _LOGIN_LOCK_SECONDS = 60
+SESSION_COOKIE = "noti_gate_session"
+
+
+def check_origin(origin: str | None, host: str) -> None:
+    _check_origin(origin, host)
+
+
+def verify_http_session(st: PanelCtx, request: Request) -> None:
+    """只接受当前页面显式提供的令牌，不再从 Cookie 自动恢复登录。"""
+    _check_origin(request.headers.get("origin"), request.headers.get("host", ""))
+    supplied = request.headers.get("X-Webchat-Token") or request.query_params.get("token") or ""
+    if not totp_mod.verify_session(st.secret, supplied, st.session_days):
+        raise HTTPException(status_code=401, detail="会话无效或已过期，请重新登录")
+
+
+def login_response(st: PanelCtx, request: Request, code: str) -> JSONResponse:
+    """共用 TOTP 和限流；令牌只返回给当前页面，最长三小时。"""
+    _check_origin(request.headers.get("origin"), request.headers.get("host", ""))
+    now = time.monotonic()
+    if now < st.login_locked_until:
+        return JSONResponse({
+            "ok": False,
+            "error": f"尝试过于频繁，请 {st.login_locked_until - now:.0f} 秒后再试",
+        })
+    if not totp_mod.verify_totp(st.secret, code):
+        st.login_fails += 1
+        if st.login_fails >= _LOGIN_MAX_FAILS:
+            st.login_fails = 0
+            st.login_locked_until = now + _LOGIN_LOCK_SECONDS
+            log.warning("[WebChat] TOTP 连续校验失败，登录已临时锁定")
+        return JSONResponse({"ok": False, "error": "动态码不正确"})
+    st.login_fails = 0
+    token, expires = totp_mod.issue_session(st.secret, st.session_days)
+    log.info("[WebChat] TOTP 登录成功，会话已签发")
+    response = JSONResponse({"ok": True, "token": token, "expires_in": expires}, headers={"Cache-Control": "no-store"})
+    # 删除旧版持久 Cookie；新令牌绝不写入 Cookie/浏览器持久存储。
+    response.delete_cookie(
+        SESSION_COOKIE, path="/", httponly=True,
+        secure=request.url.scheme == "https", samesite="strict",
+    )
+    return response
+
+
+def logout_response(request: Request) -> JSONResponse:
+    _check_origin(request.headers.get("origin"), request.headers.get("host", ""))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(
+        SESSION_COOKIE, path="/", httponly=True,
+        secure=request.url.scheme == "https", samesite="strict",
+    )
+    return response
 
 
 class SendRequest(BaseModel):
@@ -144,44 +199,28 @@ def setup(
     st = PanelCtx(store, secret, session_days, send, send_media, status,
                   media_fetch, url_allowed, user_info)
 
-    def check_session(request: Request) -> None:
-        supplied = (
-            request.headers.get("X-Webchat-Token")
-            or request.query_params.get("token")
-            or ""
-        )
-        if not totp_mod.verify_session(st.secret, supplied, st.session_days):
-            raise HTTPException(status_code=401, detail="会话无效或已过期，请重新登录")
+    app.state.webchat_panel = st
 
     def auth_http(request: Request) -> None:
-        _check_origin(request.headers.get("origin"), request.headers.get("host", ""))
-        check_session(request)
+        verify_http_session(st, request)
 
     AUTH = Depends(auth_http)
 
+    @app.post("/gate/webchat/api/login", include_in_schema=False)
     @app.post("/webchat/api/login")
-    async def api_login(body: LoginRequest) -> dict[str, Any]:
-        now = time.monotonic()
-        if now < st.login_locked_until:
-            return {
-                "ok": False,
-                "error": f"尝试过于频繁，请 {st.login_locked_until - now:.0f} 秒后再试",
-            }
-        if not totp_mod.verify_totp(st.secret, body.code):
-            st.login_fails += 1
-            if st.login_fails >= _LOGIN_MAX_FAILS:
-                st.login_fails = 0
-                st.login_locked_until = now + _LOGIN_LOCK_SECONDS
-                log.warning("[WebChat] TOTP 连续校验失败，登录已临时锁定")
-            return {"ok": False, "error": "动态码不正确"}
-        st.login_fails = 0
-        token, expires = totp_mod.issue_session(st.secret, st.session_days)
-        log.info("[WebChat] TOTP 登录成功，会话已签发")
-        return {"ok": True, "token": token, "expires_in": expires}
+    async def api_login(body: LoginRequest, request: Request) -> JSONResponse:
+        return login_response(st, request, body.code)
 
+    @app.post("/gate/webchat/api/logout", include_in_schema=False)
+    @app.post("/webchat/api/logout")
+    async def api_logout(request: Request) -> JSONResponse:
+        return logout_response(request)
+
+    @app.get("/gate/webchat/api/chats", dependencies=[AUTH], include_in_schema=False)
     @app.get("/webchat/api/chats", dependencies=[AUTH])
-    async def api_chats() -> dict[str, Any]:
+    async def api_chats(request: Request) -> dict[str, Any]:
         chats = st.store.summary()
+        api_prefix = "/gate/webchat/api" if request.url.path.startswith("/gate/webchat/") else "/webchat/api"
         if st.user_info is not None:
             cold: list[str] = []
             for c in chats:
@@ -193,21 +232,25 @@ def setup(
                     c["username"] = info.get("username") or ""
                     u = info.get("avatar") or ""
                     if u and st.url_allowed(u):
-                        c["avatar"] = f"/webchat/api/media?u={quote(u, safe='')}"
+                        c["avatar"] = f"{api_prefix}/media?u={quote(u, safe='')}"
                 elif len(cold) < 20:
                     cold.append(openid)  # 冷缓存：后台温场，下一轮刷新可见
             for openid in cold:
                 asyncio.create_task(st.user_info(openid, fetch=True))
         return {"chats": chats}
 
+    @app.get("/gate/webchat/api/user_info", dependencies=[AUTH], include_in_schema=False)
     @app.get("/webchat/api/user_info", dependencies=[AUTH])
-    async def api_user_info(openid: str) -> dict[str, Any]:
+    async def api_user_info(request: Request, openid: str) -> dict[str, Any]:
+        api_prefix = "/gate/webchat/api" if request.url.path.startswith("/gate/webchat/") else "/webchat/api"
         """用户基本信息（官方 /v2/users/{openid}/info，TTL 缓存）。
 
         avatar 经面板代理改写为相对地址（token 由前端统一附加）。
         """
         if st.user_info is None:
             raise HTTPException(status_code=503, detail="user_info 未启用")
+        if not _OPENID_RE.fullmatch(openid):
+            raise HTTPException(status_code=400, detail="openid 格式不正确")
         info = await st.user_info(openid, fetch=True)
         if not info:
             return {"ok": False, "error": "不可用（接口无权限或对方未与 bot 互动过）"}
@@ -216,9 +259,10 @@ def setup(
                "allow_proactive_msg": bool(info.get("allow_proactive_msg"))}
         u = info.get("avatar") or ""
         if u and st.url_allowed(u):
-            out["avatar"] = f"/webchat/api/media?u={quote(u, safe='')}"
+            out["avatar"] = f"{api_prefix}/media?u={quote(u, safe='')}"
         return out
 
+    @app.get("/gate/webchat/api/messages", dependencies=[AUTH], include_in_schema=False)
     @app.get("/webchat/api/messages", dependencies=[AUTH])
     async def api_messages(
         chat: str,
@@ -227,6 +271,7 @@ def setup(
     ) -> dict[str, Any]:
         return st.store.history(chat, before=before, limit=limit)
 
+    @app.get("/gate/webchat/api/reply_target", dependencies=[AUTH], include_in_schema=False)
     @app.get("/webchat/api/reply_target", dependencies=[AUTH])
     async def api_reply_target(chat: str) -> dict[str, Any]:
         msg = st.store.latest_incoming(chat)
@@ -242,12 +287,14 @@ def setup(
             }
         }
 
+    @app.post("/gate/webchat/api/send", dependencies=[AUTH], include_in_schema=False)
     @app.post("/webchat/api/send", dependencies=[AUTH])
     async def api_send(body: SendRequest) -> dict[str, Any]:
         assert st.send is not None
         reply_msg_id = None if body.active else body.reply_msg_id
         return await st.send(body.chat, body.text, reply_msg_id)
 
+    @app.post("/gate/webchat/api/send_media", dependencies=[AUTH], include_in_schema=False)
     @app.post("/webchat/api/send_media", dependencies=[AUTH])
     async def api_send_media(
         chat: str = Form(min_length=1, max_length=200),
@@ -270,6 +317,7 @@ def setup(
         reply_msg_id = None if active else reply_msg_id
         return await st.send_media(chat, data, file_name, mime, caption.strip(), reply_msg_id)
 
+    @app.get("/gate/webchat/api/media", dependencies=[AUTH], include_in_schema=False)
     @app.get("/webchat/api/media", dependencies=[AUTH])
     async def api_media(u: str) -> Response:
         """图片代理：服务端无 Referer 回源抓取，内存中转不落盘。
@@ -287,47 +335,93 @@ def setup(
         return Response(
             content=data,
             media_type=content_type,
-            headers={"Cache-Control": "private, max-age=3600"},
+            headers={"Cache-Control": "no-store"},
         )
 
+    @app.websocket("/gate/webchat/ws")
     @app.websocket("/webchat/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
         _check_origin(ws.headers.get("origin"), ws.headers.get("host", ""))
-        supplied = ws.query_params.get("token") or ""
+        protocols = [p.strip() for p in ws.headers.get("sec-websocket-protocol", "").split(",")]
+        protocol_auth = len(protocols) == 2 and protocols[0] == "noti-gate"
+        supplied = (
+            ws.query_params.get("token")
+            or ws.headers.get("X-Webchat-Token")
+            or (protocols[1] if protocol_auth else "")
+        )
         if not totp_mod.verify_session(st.secret, supplied, st.session_days):
             await ws.close(code=4401, reason="会话无效或已过期")
             return
-        await _run_ws(ws, st)
+        await _run_ws(ws, st, supplied, "noti-gate" if protocol_auth else None)
 
+    app.mount(
+        "/gate/webchat/static",
+        NoCacheStaticFiles(directory=str(STATIC_DIR)),
+        name="gate_webchat_static",
+    )
     app.mount(
         "/webchat/static",
         NoCacheStaticFiles(directory=str(STATIC_DIR)),
         name="webchat_static",
     )
 
-    # 面板首页（bison 版注册在 __init__；此处收拢进 setup，带不带尾斜杠都可达）
-    for path in ("/webchat", "/webchat/"):
+    # Public login shell; all data routes remain protected by the shared session.
+    for path in ("/gate/webchat", "/gate/webchat/", "/webchat", "/webchat/"):
         @app.get(path, include_in_schema=False)
         async def webchat_index() -> FileResponse:
-            return FileResponse(STATIC_DIR / "index.html")
+            return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
-    log.info("[WebChat] 路由已挂载: /webchat/（TOTP 登录）")
+    log.info("[WebChat] 路由已挂载 /webchat/ 与 /gate/webchat/（共享TOTP session）")
 
 
-async def _run_ws(ws: WebSocket, st: PanelCtx) -> None:
-    await ws.accept()
+async def _run_ws(ws: WebSocket, st: PanelCtx, token: str, subprotocol: str | None = None) -> None:
+    await ws.accept(subprotocol=subprotocol)
     queue = st.store.subscribe()
+    receive_task = asyncio.create_task(ws.receive())
+    record_task = None
     try:
         hello: dict[str, Any] = {"type": "hello"}
         if st.status is not None:
             hello["bots"] = st.status()
         await ws.send_json(hello)
+        expires_at = int(token.split(".", 1)[0]) + totp_mod.session_ttl(st.session_days)
         while True:
-            record = await queue.get()
-            await ws.send_json(record)
+            remaining = expires_at - time.time()
+            if remaining <= 0 or not totp_mod.verify_session(st.secret, token, st.session_days):
+                await ws.close(code=4401, reason="会话已到期，请重新验证 TOTP")
+                break
+            record_task = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait(
+                {record_task, receive_task}, timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                await ws.close(code=4401, reason="会话已到期，请重新验证 TOTP")
+                break
+            if receive_task in done:
+                event = receive_task.result()
+                if event["type"] == "websocket.disconnect":
+                    break
+                receive_task = asyncio.create_task(ws.receive())
+            if record_task in done:
+                if not totp_mod.verify_session(st.secret, token, st.session_days):
+                    await ws.close(code=4401, reason="会话已到期，请重新验证 TOTP")
+                    break
+                await ws.send_json(record_task.result())
+            else:
+                record_task.cancel()
+                await asyncio.gather(record_task, return_exceptions=True)
+            record_task = None
     except (WebSocketDisconnect, asyncio.CancelledError, RuntimeError):
         pass
     except Exception:  # noqa: BLE001
         log.exception("[WebChat] WebSocket 连接异常")
     finally:
+        pending = [task for task in (record_task, receive_task) if task is not None]
+        for task in pending:
+            task.cancel()
         st.store.unsubscribe(queue)
+        try:
+            await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            pass

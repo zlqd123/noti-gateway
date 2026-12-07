@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from pathlib import Path
 
 from . import uploads as upmod
@@ -24,6 +24,7 @@ from .dispatcher import Dispatcher, SubmitError
 from .hub import Hub
 from .ingest import MAX_BODY, build_notification, parse_http, resolve_media_urls
 from .plugins import PluginCtx, setup_plugins
+from .plugins.gate import setup as setup_gate
 from .store import Store
 from .targets import QQTokenCache, build_targets
 
@@ -78,6 +79,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.state.dispatcher = disp
     app.state.hub = hub
     app.state.plugins = plg
+    app.state.config_path = cfg.config_path
+    setup_gate(plg)
     # 入站长连接注册表：WS 按连接 id 记账，SSE 只计数
     app.state.ws_conns: dict[int, dict[str, Any]] = {}
     app.state.ws_seq = itertools.count(1)
@@ -168,6 +171,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if req is None:
             return PlainTextResponse("ok", status_code=200)
         return await _handle(req, route)
+
+    @app.get("/", include_in_schema=False)
+    async def root_redirect() -> RedirectResponse:
+        return RedirectResponse(url="/gate/", status_code=307)
+
+    @app.head("/", include_in_schema=False)
+    async def root_head() -> Response:
+        return Response(status_code=307, headers={"Location": "/gate/"})
 
     # ---------------- 分片上传收件（/u/*） ----------------
     # 大文件先分片推给网关，complete 后在 /n/{source} 的 image/file 里用 ref 引用。
