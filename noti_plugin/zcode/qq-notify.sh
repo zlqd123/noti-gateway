@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ZCode hook 通知脚本（QQ 官方机器人，C2C 单聊）
 # 接入协议/端点/HMAC 签名速记：同目录《接入文档.md》（noti-gateway 仓库根同名文件）
-#   无参数        → Stop 事件：任务完成，发文本通知
+#   无参数        → Stop 事件：任务完成，发带摘要的文本通知
 #   参数 ask      → PermissionRequest 事件：发带「允许/拒绝」回调按钮的提问卡片，
 #                   等待你在 QQ 里点击按钮。按钮点击经网关 SSE 事件订阅接收：
 #                   常驻监听在线就用它，否则钩子现场拉起一次性监听器
@@ -364,7 +364,7 @@ fi
 # ---------- 3b. 任务完成模式：文本走网关通知接口；失败换 raw_qq 卡片通道重发 ----------
 # 会话标识：钩子环境注入 CLAUDE_SESSION_ID；兜底从 stdin JSON 提取
 input=""
-if [[ ! -t 0 ]]; then input=$(head -c 4096 2>/dev/null); fi
+if [[ ! -t 0 ]]; then input=$(head -c 65536 2>/dev/null); fi
 
 # 载荷采样：保存最近 10 次 Stop 的原始 stdin JSON，用于区分主会话/子任务事件
 if [[ -n "$input" ]]; then
@@ -376,6 +376,22 @@ fi
 sid="${CLAUDE_SESSION_ID:-${ZCODE_SESSION_ID:-}}"
 if [[ -z "$sid" ]]; then
   sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | tail -1)
+fi
+
+# 摘要：最终回复的前 200 字。responsePreview 在 JSON 里靠前（被截断也拿得到），
+# last_assistant_message / responseText 兜底；多行与 Markdown 空白折叠成一行。
+summary=""
+if [[ -n "$input" ]]; then
+  summary=$(printf '%s' "$input" | python -c '
+import json, re, sys
+try:
+    d = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+except Exception:
+    sys.exit()
+t = d.get("responsePreview") or d.get("last_assistant_message") or d.get("responseText") or ""
+t = re.sub(r"\s+", " ", str(t)).strip()
+sys.stdout.buffer.write(t[:200].encode("utf-8"))
+' 2>/dev/null)
 fi
 
 # 同一会话完成通知的静默窗口：秒。快速连发的回合（含自动重试触发的多次 Stop）只推第一条
@@ -415,6 +431,9 @@ if [[ -n "$title" ]]; then
   msg="$msg"$'\n'"📌 ${title:0:60}"
 elif [[ -n "$dir" ]]; then
   msg="$msg"$'\n'"📁 $dir"
+fi
+if [[ -n "$summary" ]]; then
+  msg="$msg"$'\n'"📝 ${summary}"
 fi
 
 if [[ -n "$GATEWAY_URL" ]]; then
