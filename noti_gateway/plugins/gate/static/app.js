@@ -1012,6 +1012,8 @@
     return values;
   }
 
+  const protocolLabels = { chat: "Chat Completions", response: "OpenAI Responses", "oc-response": "Responses + OpenCode" };
+  function protocolLabel(value) { return protocolLabels[value] || "未知协议（需重新选择）"; }
   function modelPair(provider, model) { return JSON.stringify([provider, model]); }
   function currentModelChoice() {
     const effective = detail?.effective || {}, overrides = detail?.item?.overrides || {};
@@ -1113,6 +1115,7 @@
     if (!Array.isArray(data?.items) || !data.default || typeof data.default !== "object") throw new Error("模型目录响应格式不正确。");
     return { writable: data.writable === true, default: { provider: String(data.default.provider || ""), model: String(data.default.model || "") },
       items: data.items.map((item) => ({ id: String(item.id || ""), name: String(item.name || item.id || ""), api_base: String(item.api_base || ""),
+        protocol: item.protocol === undefined ? "chat" : item.protocol,
         api_key_set: item.api_key_set === true, legacy: item.legacy === true || item.id === "legacy", search_body: item.search_body || {},
         models: (Array.isArray(item.models) ? item.models : []).map((model) => ({ id: String(model.id || ""), name: String(model.name || model.id || "") })) })) };
   }
@@ -1162,7 +1165,7 @@
       const edit = providerButton("edit", "编辑", provider.id); edit.addEventListener("click", () => openProviderEditor(provider.id)); actions.append(edit);
       if (!provider.legacy) { const remove = providerButton("delete", "删除", provider.id, true); remove.addEventListener("click", () => { void deleteProvider(provider.id); }); actions.append(remove); }
       heading.append(title, actions); card.append(heading);
-      card.append(textNode("p", `OpenAI Chat Completions · ${provider.api_key_set ? "Key 已配置（不回显）" : "未保存 Key"} · ${provider.models.length} 个模型`, "small muted"));
+      card.append(textNode("p", `${protocolLabel(provider.protocol)} · ${provider.api_key_set ? "Key 已配置（不回显）" : "未保存 Key"} · ${provider.models.length} 个模型`, "small muted"));
       const models = textNode("div", "", "provider-model-chips");
       for (const model of provider.models) { const chip = textNode("span", model.name || model.id, "provider-model-chip"); chip.title = model.id; models.append(chip); }
       card.append(models); list.append(card);
@@ -1210,7 +1213,19 @@
     const idInput = providerField(grid, "内部标识", "providerId", provider?.id || ""); idInput.maxLength = 32; idInput.required = true; idInput.pattern = "(?:[a-z0-9_]|-){1,32}"; idInput.readOnly = !!provider;
     idInput.closest(".provider-field").append(textNode("p", "用于关联会话，保存后保持不变；显示名称可随时修改。", "small muted"));
     const nameInput = providerField(grid, "显示名称", "providerName", provider?.name || ""); nameInput.maxLength = 80; nameInput.required = true;
-    const baseInput = providerField(grid, "API 地址（OpenAI Chat Completions）", "providerApiBase", provider?.api_base || "", "url"); baseInput.required = true; baseInput.closest(".provider-field").classList.add("full-span");
+    const protocolField = textNode("div", "", "provider-field");
+    const protocolTitle = textNode("label", "接入协议"); protocolTitle.htmlFor = "providerProtocol";
+    const protocolInput = document.createElement("select"); protocolInput.id = "providerProtocol"; protocolInput.required = true;
+    for (const [value, label] of Object.entries(protocolLabels)) protocolInput.append(new Option(label, value));
+    const selectedProtocol = provider ? provider.protocol : "chat";
+    if (!Object.prototype.hasOwnProperty.call(protocolLabels, selectedProtocol)) protocolInput.prepend(new Option("未知协议，请重新选择", ""));
+    protocolInput.value = Object.prototype.hasOwnProperty.call(protocolLabels, selectedProtocol) ? selectedProtocol : "";
+    const protocolHint = textNode("p", "", "small muted"); protocolHint.id = "providerProtocolHint";
+    protocolInput.setAttribute("aria-describedby", protocolHint.id);
+    const describeProtocol = () => { protocolHint.textContent = protocolInput.value === "chat" ? "使用 /chat/completions；兼容现有连接，DeepSeek 显式搜索模式使用此协议。" : protocolInput.value === "response" ? "使用 /responses；适用于 OpenAI Responses 兼容服务。" : protocolInput.value === "oc-response" ? "使用 /responses，并携带 OpenCode 兼容请求头；同一会话保持稳定的匿名标识。" : "当前配置协议无效；请选择服务支持的协议后保存。"; };
+    protocolInput.addEventListener("change", describeProtocol); describeProtocol();
+    protocolField.append(protocolTitle, protocolInput, protocolHint); grid.append(protocolField);
+    const baseInput = providerField(grid, "API 地址（与所选协议匹配）", "providerApiBase", provider?.api_base || "", "url"); baseInput.required = true; baseInput.closest(".provider-field").classList.add("full-span");
     const keyInput = providerField(grid, `API Key · ${provider?.api_key_set ? "已配置（不回显）" : "未配置"}`, "providerApiKey", "", "password"); keyInput.spellcheck = false; keyInput.placeholder = "留空保留已保存的 Key"; keyInput.closest(".provider-field").classList.add("full-span");
     form.append(grid);
     const clearLabel = textNode("label", "", "check key-clear"); const clear = document.createElement("input"); clear.type = "checkbox"; clear.id = "providerClearKey";
@@ -1245,7 +1260,9 @@
       if (!models.length || models.some((model) => !model.id || /\s/.test(model.id) || model.id.length > 200 || model.name.length > 80)) throw new Error("至少填写一个模型；ID 最多 200 字且不含空格，名称最多 80 字。");
       if (new Set(models.map((model) => model.id)).size !== models.length) throw new Error("同一供应商内的模型 ID 不能重复。");
       for (const model of models) model.name ||= model.id.slice(0, 80);
-      payload = { api_base: apiBase, models };
+      const protocol = $("#providerProtocol").value;
+      if (!Object.prototype.hasOwnProperty.call(protocolLabels, protocol)) throw new Error("请选择支持的接入协议。");
+      payload = { api_base: apiBase, protocol, models };
       payload.name = $("#providerName").value.trim(); if (!payload.name) throw new Error("请填写供应商名称。");
       if (!legacy) payload.search_body = jsonObject("#providerSearchBody", "供应商搜索请求体");
       if (!editingProvider) payload.id = id;

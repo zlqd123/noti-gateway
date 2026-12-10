@@ -280,7 +280,9 @@ AI 页面使用独立于 QQ 用户的网页会话，网页提问的回答只显�
 
 AI 页面采用参考 [DeepSeek chat-demo](https://github.com/deepseek-ai/chat-demo) 的侧栏、居中对话和底部输入区，并复用其他管理页的深色配色。输入区的模型菜单可按名称搜索，按供应商分组；切换只改变当前会话的供应商和模型，保留其余参数覆盖。设置参考 DSH 的分页组织为“模型、通用、联网与角色、当前会话”，使用原生 HTML、CSS、JavaScript，不加载前端框架、远程资源，不后台轮询或自动探测模型。
 
-“模型”页可新增、编辑和删除 OpenAI Chat Completions 兼容供应商，维护模型 ID、显示名称和顺序，并选择新会话默认模型。原配置自动作为“现有连接”使用，无需重新填写端点和 Key；密钥留空保留，明确勾选清除才删除，关闭设置清除未保存的密钥草稿。新会话保存当时的默认供应商和模型，已有会话不会随默认值切换。删除供应商或移除模型后，仍引用它的会话会提示重新选择并阻止发送，不自动改用其他连接。网页默认模型与 QQ 的原有默认配置分别维护，设置保存本身不调用供应商。
+“模型”页可新增、编辑和删除 OpenAI Chat Completions 兼容供应商，维护模型 ID、显示名称和顺序，并选择新会话默认模型。原配置自动作为“现有连接”使用，无需重新填写端点和 Key；密钥留空保留，明确勾选清除才删除，关闭设置清除未保存的密钥草稿。新会话保存当时的默认供应商和模型，已有会话不会随默认值切换。删除供应商或移除模型后，仍引用它的会话会提示重新选择并阻止发送，不自动改用其他连接。网页默认模型与 QQ 的原有默认配置分别维护，设置保存本身不调用供应商。接入协议写在供应商的 `protocol` 字段，可选 `chat`（Chat Completions，`/chat/completions`）、`response`（OpenAI Responses，`/responses`）和 `oc-response`（Responses 加 OpenCode 请求头）；历史省略时默认 `chat`，未知值会标记为未配置，需重新选择后保存。
+
+`oc-response` 使用普通 OpenCode provider 分支的四个会话头 `x-session-affinity`、`X-Session-Id`、`originator: opencode`、`session_id`，以及 `User-Agent: opencode/2.5.1 (OS release; arch)`；会话值由网关生成稳定的匿名标识。头部依据 [OpenCode request.ts](https://github.com/anomalyco/opencode/blob/846d548154390433f9a5b63d6ca12dac64fcc55b/packages/opencode/src/session/llm/request.ts) 和 [OpenAI hook](https://github.com/anomalyco/opencode/blob/51e310c9/packages/opencode/src/plugin/codex.ts) 的官方源码，不包含 Zen 专用 `x-opencode-*` 头。DeepSeek `_deepseek_web` 的显式 `server`/`api` 模式仅用于 `chat`；Responses 协议使用供应商原生工具字段（通过 `extra_body`）而不自动转换。
 
 发送按钮旁的“深度思考”“联网搜索”仅控制本轮请求，不改全局或会话默认值；新打开会话时搜索开关按生效配置初始化。用户消息立即显示，回答、供应商返回的思考内容和实际观测到的工具事件逐步更新；停止、连接中断或失败会标记本轮未保存，可原位重试。Enter 发送、Shift+Enter 换行，也保留 Ctrl+Enter。手机端侧栏可收起。
 

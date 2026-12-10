@@ -204,7 +204,7 @@
           <div class="ai-settings-body">
             <div class="ai-settings-readiness"><div id="aiReadiness" class="notice" role="status">正在读取 AI 状态…</div><p id="aiQQStatus" class="small muted" role="status"></p></div>
             <section id="aiSettingsPanelModels" class="ai-settings-panel" role="tabpanel" aria-labelledby="aiSettingsTabModels" tabindex="0" hidden>
-              <div class="section-heading"><div><h3>供应商与模型</h3><p class="small muted">原生 OpenAI Chat Completions 协议。手动管理，不自动探测连接或模型。</p></div><div class="actions"><button id="aiProvidersRefresh" class="quiet compact" type="button">刷新列表</button><button id="aiProviderAdd" class="primary compact" type="button">＋ 供应商</button></div></div>
+              <div class="section-heading"><div><h3>供应商与模型</h3><p class="small muted">支持 Chat Completions、OpenAI Responses 和 Responses + OpenCode headers；手动管理，不自动探测连接或模型。</p></div><div class="actions"><button id="aiProvidersRefresh" class="quiet compact" type="button">刷新列表</button><button id="aiProviderAdd" class="primary compact" type="button">＋ 供应商</button></div></div>
               <p id="aiProvidersStatus" class="feedback" role="status">正在读取模型目录…</p>
               <form id="aiDefaultModelForm" class="ai-default-model"><label for="aiDefaultModel">新网页会话的默认模型</label><div class="default-model-controls"><select id="aiDefaultModel" disabled><option value="">请选择模型</option></select><button id="aiDefaultSave" class="compact" type="submit" disabled>保存默认</button></div><p class="small muted">仅影响之后新建的网页会话，不改变现有会话或 QQ 默认模型。</p><p id="aiDefaultStatus" class="feedback" role="status"></p></form>
               <div id="aiProviderCreate"></div><div id="aiProviderList" class="provider-list"></div>

@@ -46,7 +46,7 @@ _SESSION_ID_RE = re.compile(r"^[1-9][0-9]{0,8}$")
 _OVERRIDE_KEYS = {"provider", "model", "system", "temperature", "top_p", "max_tokens", "search", "history_turns"}
 _CONFIG_KEYS = {
     "enabled", "api_base", "api_key", "model", "system", "temperature", "top_p",
-    "max_tokens", "history_turns", "timeout", "search", "search_body", "presets",
+    "max_tokens", "history_turns", "timeout", "search", "search_body", "presets", "protocol",
 }
 _SECRET_FIELDS = {
     "apikey", "apitoken", "accesskey", "accesstoken", "authtoken", "refreshtoken",
@@ -217,6 +217,7 @@ def _public_config(cfg: AiCfg, presets: dict[str, dict[str, Any]]) -> dict[str, 
         "enabled": bool(cfg.enabled),
         "configured": _configured(cfg),
         "api_base": legacy_base,
+        "protocol": getattr(cfg, "protocol", "chat"),
         "api_key_set": bool(str(cfg.api_key or "").strip()),
         "model": str(cfg.model or ""),
         "system": str(cfg.system or ""),
@@ -324,7 +325,8 @@ class GateService:
         self.ai_busy: set[int] = set()
         self.ai_stream_reservations: dict[int, object] = {}
         self.ai_session_locks: dict[int, asyncio.Lock] = {}
-        self.client = ChatClient(ctx.client, ctx.cfg.ai.api_base, ctx.cfg.ai.api_key, ctx.cfg.ai.timeout)
+        self.client = ChatClient(ctx.client, ctx.cfg.ai.api_base, ctx.cfg.ai.api_key, ctx.cfg.ai.timeout,
+                                 protocol=ctx.cfg.ai.protocol)
         self._routing_client = self.client
         self.presets: dict[str, dict[str, Any]] = {**BUILTIN_PRESETS, **(ctx.cfg.ai.presets or {})}
         selected_config = getattr(ctx.app.state, "config_path", "") or getattr(ctx.cfg, "config_path", "")
@@ -460,14 +462,19 @@ class GateService:
         else:
             await self._apply_config(updates, ai_plugin)
 
-    def _request_client(self, effective: dict[str, Any]):
-        # Preserve the documented legacy test seam without routing production via
-        # a shared mutable client. An explicitly injected ChatClient keeps its transport.
+    def _request_client(self, effective: dict[str, Any], *, session_id: str | None = None):
+        # Preserve FakeClient.complete/stream signatures and injected test transports.
         if effective["provider"] == model_catalog.LEGACY and self.client is not self._routing_client:
-            return copy.copy(self.client) if isinstance(self.client, ChatClient) else self.client
+            if not isinstance(self.client, ChatClient):
+                return self.client
+            provider = copy.copy(self.client)
+            if session_id is not None:
+                provider.session_id = session_id
+            return provider
         raw = model_catalog.spec(self.cfg.ai, effective["provider"]) or {}
         return ChatClient(self.ctx.client, str(raw.get("api_base") or ""),
-                          str(raw.get("api_key") or ""), float(self.cfg.ai.timeout))
+                          str(raw.get("api_key") or ""), float(self.cfg.ai.timeout),
+                          protocol=raw.get("protocol", "chat"), session_id=session_id)
 
     def _request_redactions(self, provider: Any) -> tuple[str, ...]:
         values = set(_private_values(self.cfg.ai, endpoints=True))
@@ -695,6 +702,8 @@ class GateService:
                 if not isinstance(value, str) or len(value) > 4096:
                     raise HTTPException(status_code=400, detail="api_key 格式无效")
                 updates[key] = value.strip()
+            elif key == "protocol":
+                updates[key] = model_catalog.protocol(value)
             elif key == "api_base":
                 updates[key] = model_catalog.api_base(value, empty=True)
             elif key == "model":
@@ -792,11 +801,13 @@ class GateService:
                 self.presets = {**BUILTIN_PRESETS, **(self.cfg.ai.presets or {})}
             if not set(updates) & _CONFIG_KEYS:
                 return  # Catalog/default-only changes never reconfigure QQ.
-            self.client = ChatClient(self.ctx.client, self.cfg.ai.api_base, self.cfg.ai.api_key, self.cfg.ai.timeout)
+            self.client = ChatClient(self.ctx.client, self.cfg.ai.api_base, self.cfg.ai.api_key, self.cfg.ai.timeout,
+                                     protocol=self.cfg.ai.protocol)
             self._routing_client = self.client
             if ai_plugin is not None:
                 ai_plugin.client = ChatClient(
-                    self.ctx.client, self.cfg.ai.api_base, self.cfg.ai.api_key, self.cfg.ai.timeout
+                    self.ctx.client, self.cfg.ai.api_base, self.cfg.ai.api_key, self.cfg.ai.timeout,
+                    protocol=self.cfg.ai.protocol
                 )
                 if "presets" in updates:
                     ai_plugin.presets = {**BUILTIN_PRESETS, **(self.cfg.ai.presets or {})}
@@ -1149,7 +1160,7 @@ class GateService:
                                              max(0, int(effective.get("history_turns") or 0)))
                     messages = [{"role": "system", "content": system_prompt(str(effective.get("system") or ""))},
                                 *history, {"role": "user", "content": text.strip()}]
-                    provider = self._request_client(effective)
+                    provider = self._request_client(effective, session_id=str(row["id"]))
                     redactions = self._request_redactions(provider)
                     params = {"model": effective["model"], "temperature": effective.get("temperature"),
                               "top_p": effective.get("top_p"), "max_tokens": effective.get("max_tokens"),
@@ -1199,7 +1210,7 @@ class GateService:
                     history = await self._db(self.ai_store.history, sid, max(0, int(effective.get("history_turns") or 0)))
                     messages = [{"role": "system", "content": system_prompt(str(effective.get("system") or ""))},
                                 *history, {"role": "user", "content": text.strip()}]
-                    provider = self._request_client(effective)
+                    provider = self._request_client(effective, session_id=str(row["id"]))
                     redactions = self._request_redactions(provider)
                     params = {"model": effective["model"], "temperature": effective.get("temperature"),
                               "top_p": effective.get("top_p"), "max_tokens": effective.get("max_tokens"), "extra_body": extra}

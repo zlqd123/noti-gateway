@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 
 LEGACY = "legacy"
+PROTOCOLS = ("chat", "response", "oc-response")
 PROVIDER_ID = re.compile(r"^[a-z0-9_-]{1,32}$")
 MAX_PROVIDERS = 32
 MAX_MODELS = 100
@@ -85,13 +86,21 @@ def search_body(value: Any) -> dict[str, Any]:
     return copy.deepcopy(value)
 
 
+def protocol(value: Any) -> str:
+    if not isinstance(value, str) or value not in PROTOCOLS:
+        invalid("protocol 仅支持 chat、response 或 oc-response")
+    return value
+
+
 def provider_patch(body: dict[str, Any], *, create: bool = False, legacy: bool = False) -> dict[str, Any]:
-    allowed = {"name", "api_base", "api_key", "clear_api_key", "models", "search_body"}
+    allowed = {"name", "api_base", "api_key", "clear_api_key", "models", "search_body", "protocol"}
     if create:
         allowed = (allowed | {"id"}) - {"clear_api_key"}
     if set(body) - allowed or (create and not {"id", "name", "api_base", "models"} <= set(body)):
         invalid("模型服务包含不支持或缺少的字段")
     updates: dict[str, Any] = {}
+    if "protocol" in body or create:
+        updates["protocol"] = protocol(body.get("protocol", "chat"))
     if "id" in body:
         updates["id"] = provider_id(body["id"], legacy=False)
     if "name" in body:
@@ -155,8 +164,9 @@ def spec(cfg: Any, pid: str) -> dict[str, Any] | None:
         if current and current not in {row["id"] for row in models}:
             models.append({"id": current, "name": current[:80]})
         return {"name": str(getattr(cfg, "legacy_name", "") or "现有连接"), "api_base": cfg.api_base, "api_key": cfg.api_key,
-                "models": models, "search_body": cfg.search_body or {}}
-    return managed(cfg).get(pid)
+                "models": models, "search_body": cfg.search_body or {}, "protocol": getattr(cfg, "protocol", "chat")}
+    raw = managed(cfg).get(pid)
+    return {**raw, "protocol": raw.get("protocol", "chat")} if raw is not None else None
 
 
 def default_selection(cfg: Any) -> dict[str, str]:
@@ -171,13 +181,15 @@ def selection(cfg: Any, pid: str, mid: str, *, custom_legacy: bool = False) -> d
     raw = spec(cfg, pid)
     models = display_models(raw.get("models")) if raw else []
     chosen = next((row for row in models if row["id"] == mid), None)
+    selected_protocol = raw.get("protocol", "chat") if raw else "chat"
     try:
+        protocol(selected_protocol)
         valid_model = bool(model_id(mid)) and (chosen is not None or (pid == LEGACY and custom_legacy))
         endpoint = api_base(raw.get("api_base", "")) if raw else ""
     except HTTPException:
         valid_model, endpoint = False, ""
     return {"provider": pid, "provider_name": str(raw.get("name") or pid) if raw else pid,
-            "model": mid, "model_name": chosen["name"] if chosen else mid,
+            "model": mid, "model_name": chosen["name"] if chosen else mid, "protocol": selected_protocol,
             "configured": bool(raw is not None and valid_model and endpoint),
             "search_configured": bool(raw and isinstance(raw.get("search_body"), dict) and raw["search_body"])}
 
@@ -191,6 +203,9 @@ def catalog(cfg: Any, *, writable: bool) -> dict[str, Any]:
         except HTTPException:
             endpoint = ""  # Old hand-edited URLs must never disclose embedded credentials.
         items.append({"id": pid, "name": str(raw.get("name") or pid), "api_base": endpoint,
+                      "protocol": raw.get("protocol", "chat"),
+                      "configured": any(selection(cfg, pid, row["id"])["configured"]
+                                        for row in display_models(raw.get("models"))),
                       "api_key_set": bool(str(raw.get("api_key") or "").strip()),
                       "models": display_models(raw.get("models")),
                       "search_body": copy.deepcopy(raw.get("search_body") or {}), "legacy": pid == LEGACY})

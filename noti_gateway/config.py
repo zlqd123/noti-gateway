@@ -249,9 +249,9 @@ class WebchatCfg:
 @dataclass
 class AiCfg:
     # AI 聊天插件（ai）：QQ 里以 AI / ai 开头提问；多会话 + 预设 + 联网搜索，无 agent。
-    # 供应商无关：任何 OpenAI 兼容的 /chat/completions 接口都能接。
+    # 供应商无关：兼容 Chat Completions 或 OpenAI Responses 接口。
     enabled: bool = False
-    api_base: str = ""            # 接口根地址（如 https://api.example.com/v1），拼 /chat/completions
+    api_base: str = ""            # 接口根地址（如 https://api.example.test/v1），按 protocol 选择路径
     api_key: str = ""             # Bearer 密钥；留空则不带 Authorization（本地推理服务等）
     model: str = ""               # 默认模型（可被预设 / 会话配置覆盖）
     system: str = "你是一个简洁、准确、友好的中文助手。"   # 默认系统提示
@@ -275,6 +275,8 @@ class AiCfg:
     legacy_name: str = "现有连接"
     default_provider: str = ""
     default_model: str = ""
+    # 接入协议：历史未配置时仍使用 Chat Completions；未知值保留供 UI 修复。
+    protocol: str = "chat"        # chat / response / oc-response
 
 
 @dataclass

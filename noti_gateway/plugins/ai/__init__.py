@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import contextlib
 import logging
 import re
@@ -295,7 +296,7 @@ class AiPlugin:
         self.ctx = ctx
         self.cfg = cfg
         self.store = AiStore(ctx.db_path)
-        self.client = ChatClient(ctx.client, cfg.api_base, cfg.api_key, cfg.timeout)
+        self.client = ChatClient(ctx.client, cfg.api_base, cfg.api_key, cfg.timeout, protocol=cfg.protocol)
         self.presets: dict[str, dict[str, Any]] = {**BUILTIN_PRESETS, **(cfg.presets or {})}
         self._allowed = set(cfg.allow_openids or [])
         self._busy: set[str] = set()           # 正在等模型回答的 openid
@@ -689,7 +690,11 @@ class AiPlugin:
         messages += await self._db(self.store.history, sess["id"], int(eff["history_turns"]))
         messages.append({"role": "user", "content": text})
         async with self.runtime_lock:
-            call = asyncio.create_task(self.client.complete(
+            # Only the per-request copy carries this conversation's stable identity.
+            provider = copy.copy(self.client) if isinstance(self.client, ChatClient) else self.client
+            if isinstance(provider, ChatClient):
+                provider.session_id = str(sess["id"])
+            call = asyncio.create_task(provider.complete(
                 messages, model=eff["model"], temperature=eff["temperature"], top_p=eff["top_p"],
                 max_tokens=eff["max_tokens"], extra_body=extra))
             try:

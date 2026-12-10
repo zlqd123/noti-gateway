@@ -15,6 +15,7 @@ import json
 import math
 import re
 import time
+import uuid
 from typing import Any, AsyncIterator
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
@@ -39,18 +40,32 @@ class AiError(Exception):
 
 
 class ChatClient:
-    def __init__(self, client: httpx.AsyncClient, api_base: str, api_key: str, timeout: float) -> None:
+    def __init__(self, client: httpx.AsyncClient, api_base: str, api_key: str, timeout: float,
+                 *, protocol: str = "chat", session_id: str | None = None) -> None:
         self.client = client
         self.api_key = (api_key or "").strip()
         self.timeout = timeout
+        self.protocol = protocol
+        self.session_id = session_id or uuid.uuid4().hex
         base = (api_base or "").strip().rstrip("/")
-        # 既接受根地址（…/v1），也接受直接给到 chat/completions 的完整地址
-        self.endpoint = base if base.endswith("/chat/completions") else base + "/chat/completions"
+        route = "/responses" if protocol in ("response", "oc-response") else "/chat/completions"
+        if protocol in ("response", "oc-response"):
+            base = base.removesuffix("/chat/completions")
+        self.endpoint = base if base.endswith(route) else base + route
+
+    def _check_protocol(self) -> None:
+        if not isinstance(self.protocol, str) or self.protocol not in ("chat", "response", "oc-response"):
+            raise AiError("AI 协议无效，请选择 chat、response 或 oc-response")
 
     def build_body(self, messages: list[dict], *, model: str, temperature: float | None = None,
                    top_p: float | None = None, max_tokens: int | None = None,
                    extra_body: dict | None = None) -> dict:
-        """Assemble the request body, preserving generic extra-body fields."""
+        """Assemble the selected wire protocol; old configurations stay on chat."""
+        self._check_protocol()
+        if self.protocol != "chat":
+            from .responses import build_body
+            return build_body(messages, model=model, temperature=temperature, top_p=top_p,
+                              max_tokens=max_tokens, extra_body=extra_body)
         body: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
         for k, v in (("temperature", temperature), ("top_p", top_p), ("max_tokens", max_tokens)):
             if v is not None:
@@ -65,7 +80,11 @@ class ChatClient:
         return body
 
     async def complete(self, messages: list[dict], **params: Any) -> str:
-        """Complete once; optional explicit DeepSeek web mode uses bounded retrieval."""
+        """Complete once using the selected protocol."""
+        self._check_protocol()
+        if self.protocol != "chat":
+            from .responses import complete
+            return await complete(self, messages, params)
         if not self.endpoint.startswith(("http://", "https://")):
             raise AiError("AI 接口未配置（ai.api_base）")
         model = params.get("model")
@@ -153,6 +172,13 @@ class ChatClient:
 
     async def _stream_events(self, messages: list[dict], params: dict[str, Any],
                              started: float) -> AsyncIterator[dict[str, Any]]:
+        self._check_protocol()
+        if self.protocol != "chat":
+            from .responses import stream_events
+            async with aclosing(stream_events(self, messages, params, started)) as events:
+                async for event in events:
+                    yield event
+            return
         if not self.endpoint.startswith(("http://", "https://")):
             raise AiError("AI 接口未配置")
         if not params.get("model"):
@@ -504,7 +530,7 @@ class _StreamPrivacy:
     """Configured secrets and credential-bearing URLs never leave the provider."""
 
     def __init__(self, key: str, endpoint: str) -> None:
-        tokens = {key, endpoint, endpoint.split("/chat/completions", 1)[0]}
+        tokens = {key, endpoint, endpoint.removesuffix("/chat/completions").removesuffix("/responses")}
         self.host = ""
         try:
             parsed = urlsplit(endpoint)

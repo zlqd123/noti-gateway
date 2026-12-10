@@ -139,15 +139,17 @@ agents:
   md_card_sources: []        # 卡片适用来源；空 = 同 sources，自定义来源也须加入 sources
 
 # --- AI 聊天（可选）：QQ 里以 AI / ai 开头提问；多会话 / 预设 / 联网搜索，无 agent ---
-# plugins 清单加 "ai" 启用。供应商无关：任何 OpenAI 兼容的 /chat/completions 接口都能接。
+# plugins 清单加 "ai" 启用。protocol 可选 chat（默认，/chat/completions）、response（OpenAI /responses）、
+# oc-response（Responses + OpenCode 会话请求头）；历史未配置 protocol 时按 chat 处理。
 # 准入：allow_openids 之外的用户不触发（模型调用有成本；名单为空 = 无人可用）。
 # 联网搜索：search_body 仅在会话 search 开启时生效；可显式配置 DeepSeek 搜索和抓取。
 # 原生工具 mode: server 由模型决定调用；mode: api 为有界 Search/Fetch + 单次模型请求。
 # 留空 {} 不会增加搜索能力；仅看到「联网：开」不代表接口实际做了检索。
 # ai:
 #   enabled: false
-#   api_base: "https://api.example.com/v1" # 替换为供应商接口根地址；也可直接给完整 /chat/completions
-#   api_key: "<密钥>"                     # Bearer 密钥；留空则不带 Authorization（本地推理服务）
+#   protocol: chat                         # chat / response / oc-response；省略即 chat
+#   api_base: "https://api.example.test/v1" # 按协议选择 /chat/completions 或 /responses
+#   api_key: "dummy"                      # 示例占位；部署时替换或留空
 #   model: "<模型名>"
 #   system: "你是一个简洁、准确、友好的中文助手。先给结论，再给必要说明；不确定时说明，不编造事实、来源或执行结果。"
 #   temperature: 0.7
