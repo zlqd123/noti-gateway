@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="same-origin">
   <title>NotiGateway</title>
-  <link rel="stylesheet" href="/gate/static/app.css?v=8">
+  <link rel="stylesheet" href="/gate/static/app.css?v=9">
   <script src="/gate/static/app.js?v=8" defer></script>
 </head>
 <body>
@@ -143,11 +143,14 @@
           <form id="aiNewForm" class="new-session"><label class="sr-only" for="aiNewName">新会话名称</label><input id="aiNewName" type="text" maxlength="20" pattern="[^\s]+" title="1–20 个字符，不含空格且不能为纯数字" placeholder="新对话名称" required><button id="aiNewSubmit" class="primary compact" type="submit">＋ 新建</button></form>
           <p id="aiSessionsStatus" class="feedback" role="status"></p>
           <div id="aiSessions" class="ai-sessions" aria-label="AI 会话列表"></div>
-          <div class="ai-sidebar-foot"><span>网页独立会话</span><a href="https://github.com/deepseek-ai/chat-demo" target="_blank" rel="noopener noreferrer">界面致谢 DeepSeek</a></div>
+          <div class="ai-sidebar-foot">
+            <button id="aiSettingsOpen" class="quiet ai-settings-entry" type="button" aria-haspopup="dialog" aria-controls="aiSettingsDialog"><span class="ai-settings-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m9.4 3-.6 2.2-1.6.9L5 5.5 2.6 9.7l1.6 1.6v1.8l-1.6 1.6L5 18.9l2.2-.6 1.6.9.6 2.2h5.2l.6-2.2 1.6-.9 2.2.6 2.4-4.2-1.6-1.6v-1.8l1.6-1.6L19 5.5l-2.2.6-1.6-.9L14.6 3Z"/><circle cx="12" cy="12.2" r="3.1"/></svg></span><span>设置</span><span class="ai-settings-chevron" aria-hidden="true">›</span></button>
+            <div class="ai-sidebar-meta"><span>网页独立会话</span><a href="https://github.com/deepseek-ai/chat-demo" target="_blank" rel="noopener noreferrer">致谢 DeepSeek</a></div>
+          </div>
         </aside>
         <button class="ai-sidebar-scrim" id="aiSidebarScrim" type="button" aria-label="关闭会话侧栏" hidden></button>
         <section class="ai-chat" aria-label="AI 当前会话">
-          <header class="ai-chat-toolbar"><button id="aiSidebarToggle" class="quiet compact" type="button" aria-controls="aiSidebar" aria-expanded="false" aria-label="展开会话列表">☰</button><div><strong id="aiChatTitle">新的对话</strong><span id="aiChatModel" class="small muted"></span></div><button id="aiSettingsOpen" class="quiet compact" type="button" aria-haspopup="dialog">⚙ 设置</button></header>
+          <header class="ai-chat-toolbar"><button id="aiSidebarToggle" class="quiet compact" type="button" aria-controls="aiSidebar" aria-expanded="false" aria-label="展开会话列表">☰</button><div><strong id="aiChatTitle">新的对话</strong><span id="aiChatModel" class="small muted"></span></div></header>
           <div id="aiNoSession" class="ai-welcome"><span class="ai-welcome-mark" aria-hidden="true">✦</span><h1>今天有什么可以帮你？</h1><p>在侧栏新建或选择对话，即可开始。</p><button id="aiWelcomeNew" type="button" class="primary">＋ 开始新对话</button></div>
           <div id="aiSessionPanel" hidden>
             <div id="aiSessionSettings" hidden>
