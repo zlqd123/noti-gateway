@@ -4,7 +4,7 @@
 
     qqws        唯一拥有 QQ WS 长连接的插件：连接/心跳/重连/Resume，
                 收到事件后广播给 ctx.event_listeners，并登记 msg_id 供被动回复
-    其他插件    纯消费者：chatdownload 订阅事件做归档；reminders 等用
+    其他插件    纯消费者：chatdownload 在事件结算后归档未被接管的内容；reminders 等用
                 声明式指令（ctx.command）做交互，回复由框架统一发送
 
 插件通过 ctx 注册::
@@ -16,6 +16,9 @@
         （带被动回复参数），返回 None = 本条不回复
         aliases=("别名", …) 可选：同一指令的其他触发词（不进 #帮助 总览）
     ctx.event_listeners.append(fn)          async (type, event) -> None，全量网关事件
+    ctx.claim_event(event, plugin)         在事件处理中声明「已接管/已响应」；归档插件据此跳过
+    ctx.event_settled.append(fn)           async (type, event, claims) -> None，单次分发结束后
+                                           的统一结算入口（chatdownload 用它决定是否归档）
     ctx.notification_middleware.append(fn)  async (Notification) -> Notification|None，
                                             在 submit 入队前改写/丢弃通知（None=丢弃）
     ctx.schedule(name, fn, cron=..., interval=...)   框架级定时任务服务
@@ -34,7 +37,7 @@
 插件元信息：模块可暴露 ``META = PluginMeta(name, desc, version)``，加载时记录，
 ``#插件`` 指令与 /_stats 的 plugins 段展示。
 启用清单 config.yaml 的 ``plugins``（缺省 ["qqws", "chatdownload", "reminders"]，
-顺序即事件分发顺序：归档先于指令）。下划线开头的模块是内部助手，不作为插件加载。
+顺序即插件加载顺序；事件监听者按注册顺序执行，chatdownload 在分发结算后归档）。下划线开头的模块是内部助手，不作为插件加载。
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib import import_module
 from typing import Any, Awaitable, Callable, Sequence
@@ -64,6 +68,20 @@ C2cHandler = Callable[[str, dict], Awaitable[str | None]]
 EventListener = Callable[[str, dict], Awaitable[None]]
 # 通知中间件签名：可改写通知；返回 None = 丢弃
 NotifyMiddleware = Callable[[Any], Awaitable[Any | None]]
+# 分发结算钩子签名：(事件类型, 原始事件, 认领者集合) -> None；在本次 dispatch 结束时调用
+EventSettled = Callable[[str, dict, frozenset[str]], Awaitable[None]]
+
+
+@dataclass
+class _EventClaim:
+    """单次事件分发的认领记录：插件声明已接管后，归档插件据此跳过。"""
+
+    event: dict
+    claims: set[str] = field(default_factory=set)
+
+
+# ContextVar 而不是事件字段：原始事件保持可 JSON 序列化，且并发分发互不串扰
+_EVENT_CLAIM: ContextVar[_EventClaim | None] = ContextVar("noti_event_claim", default=None)
 
 
 @dataclass
@@ -246,6 +264,7 @@ class PluginCtx:
     on_startup: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
     on_shutdown: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
     event_listeners: list[EventListener] = field(default_factory=list)
+    event_settled: list[EventSettled] = field(default_factory=list)
     notification_middleware: list[NotifyMiddleware] = field(default_factory=list)
     health_providers: dict[str, Callable[[], bool]] = field(default_factory=dict)
     stats_providers: dict[str, Callable[[], dict]] = field(default_factory=dict)
@@ -313,6 +332,18 @@ class PluginCtx:
         for k in [k for k, (_, ts) in self._recent_msgs.items() if now - ts > self._PASSIVE_WINDOW]:
             self._recent_msgs.pop(k, None)
 
+    def claim_event(self, event: dict, plugin: str = "") -> bool:
+        """声明当前分发的这条事件已被插件接管/响应，返回是否成功登记。
+
+        只在 ``dispatch_event`` 同步调用链内有效（事件必须是同一个 dict 对象）；
+        结算钩子（如 chatdownload 归档）据此跳过已被响应的内容。
+        """
+        claim = _EVENT_CLAIM.get()
+        if claim is None or claim.event is not event:
+            return False
+        claim.claims.add(plugin or "plugin")
+        return True
+
     def _passive_meta(self, event: dict) -> dict | None:
         """事件 msg_id 在被动窗口内 -> {'msg_id', 'openid'}，否则 None（转主动消息）。"""
         msg_id = event.get("id")
@@ -341,6 +372,7 @@ class PluginCtx:
                          markdown=markdown, meta=meta)
         try:
             await self.disp.submit(n, wait=False, dedup=False)
+            self.claim_event(event, "reply")  # 已投递回复：归档插件不再保存原文
         except SubmitError as e:
             log.warning("指令回复投递失败: %s", e)
 
@@ -350,39 +382,56 @@ class PluginCtx:
         """连接插件（qqws）的广播入口：监听者 -> 多轮会话 -> 指令总线。
 
         单个监听者/指令异常只记日志，绝不影响其余订阅者与连接本身。
+        本次分发中插件通过 claim_event 声明的认领集合，在 finally 里交给
+        event_settled 钩子（chatdownload 据此只归档无人接管的内容）。
         """
-        for h in self.event_listeners:
-            try:
-                await h(type_, event)
-            except Exception:
-                log.exception("事件监听者 %r 异常 (type=%s)", getattr(h, "__qualname__", h), type_)
+        claim = _EventClaim(event=event)
+        token = _EVENT_CLAIM.set(claim)
+        try:
+            for h in self.event_listeners:
+                try:
+                    await h(type_, event)
+                except Exception:
+                    log.exception("事件监听者 %r 异常 (type=%s)", getattr(h, "__qualname__", h), type_)
 
-        if type_ != "C2C_MESSAGE_CREATE":
-            return
-        openid = str((event.get("author") or {}).get("user_openid") or "")
-        text = (event.get("content") or "").strip()
-        if not text:
-            return
-
-        # 0) 多轮会话优先：进行中的会话接管任何下一条消息
-        handled, reply = await self.sessions.feed(openid, text, event)
-        if handled:
-            if reply:
-                await self._send_reply(reply, event, title="会话")
-            return
-
-        # 1) 前缀门
-        for prefix in COMMAND_PREFIXES:
-            if not text.startswith(prefix):
-                continue
-            body = text[len(prefix):].strip()
-            if not body:
-                return  # 只发了个前缀，不当作指令
-            if body.lower() in HELP_WORDS:
-                await self._send_reply(self.help_text(), event, title="指令总览")
+            if type_ != "C2C_MESSAGE_CREATE":
                 return
-            await self._dispatch_command(body, event)
-            return
+            openid = str((event.get("author") or {}).get("user_openid") or "")
+            text = (event.get("content") or "").strip()
+            if not text:
+                return
+
+            # 0) 多轮会话优先：进行中的会话接管任何下一条消息
+            handled, reply = await self.sessions.feed(openid, text, event)
+            if handled:
+                self.claim_event(event, "session")
+                if reply:
+                    await self._send_reply(reply, event, title="会话")
+                return
+
+            # 1) 前缀门
+            for prefix in COMMAND_PREFIXES:
+                if not text.startswith(prefix):
+                    continue
+                body = text[len(prefix):].strip()
+                if not body:
+                    return  # 只发了个前缀，不当作指令
+                if body.lower() in HELP_WORDS:
+                    await self._send_reply(self.help_text(), event, title="指令总览")
+                    return
+                await self._dispatch_command(body, event)
+                return
+        finally:
+            _EVENT_CLAIM.reset(token)
+            await self._settle_event(type_, event, frozenset(claim.claims))
+
+    async def _settle_event(self, type_: str, event: dict, claims: frozenset[str]) -> None:
+        """分发结束的统一结算：逐个调用 event_settled 钩子，单个钩子异常不影响其他钩子。"""
+        for hook in self.event_settled:
+            try:
+                await hook(type_, event, claims)
+            except Exception:
+                log.exception("事件结算钩子 %r 异常 (type=%s)", getattr(hook, "__qualname__", hook), type_)
 
     async def _dispatch_command(self, body: str, event: dict) -> None:
         """按「前缀后第一个词」匹配已注册指令，回复由框架统一发送。"""
@@ -390,6 +439,8 @@ class PluginCtx:
         spec = next((s for s in self._commands if first == s.name or first in s.aliases), None)
         if spec is None:
             return  # 不是任何已注册指令：静默（消息仍会被归档）
+        # 命中指令即认领：即使处理器选择不回复，这条消息也已归该插件处理
+        self.claim_event(event, f"command:{first}")
         args = body[len(first):].strip()
         # #<指令> 帮助 或空参数（且注册过 usage）→ 用法详情；否则交给指令本体
         if spec.usage and (not args or args.lower() in HELP_WORDS):

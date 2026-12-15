@@ -164,6 +164,8 @@ class ChatdownloadCfg:
     data_dir: str = "quest"  # 归档目录（相对运行目录）
     target_users: list[str] = field(default_factory=list)  # user_openid 白名单；空 = 全部
     download_concurrency: int = 2
+    # 只归档没被其他插件接管/响应的内容（指令、多轮会话、AI 触发、已投递回复等跳过）
+    skip_handled: bool = True
     # 兼容保留：连接归属优先看 qqws.bot；两者都留空时才用它（历史配置的 bot 字段）
     bot: str = ""
 

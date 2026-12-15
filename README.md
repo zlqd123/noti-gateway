@@ -196,17 +196,18 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data)); // {"event_id":"...","que
 ## 私聊消息归档（chatdownload）
 
 对标 nonebot_plugin_chatdownload。**本插件是纯订阅者**：WS 长连接由 `qqws` 插件独占，
-chatdownload 订阅其广播的 `C2C_MESSAGE_CREATE` 事件（同一份 access_token 缓存），实时落盘：
+chatdownload 订阅框架的事件结算钩子（`ctx.event_settled`，同一份 access_token 缓存），实时落盘：
 
 | 产出 | 说明 |
 |---|---|
-| `quest/chat.txt` | 全部文本，一行一条（原始行，不分类、不滚动） |
+| `quest/chat.txt` | 归档文本，一行一条（原始行，不分类、不滚动） |
 | `quest/media/` | 图片/文件/视频即时下载到同一子目录（附件 URL 是临时 rkey，过期即失效，必须马上下载） |
-| `quest/events.jsonl` | 原始事件流水（append-only），**先落盘后下载**——附件下载失败也不丢消息本体 |
+| `quest/events.jsonl` | 归档消息的原始事件流水（append-only），**先落盘后下载**——附件下载失败也不丢消息本体 |
 | `quest/error.jsonl` | 下载失败记录（不重试，人工复查） |
 
+- **筛选（`skip_handled`，默认开启）**：只归档没有被其他插件接管/响应的内容。框架在单次事件分发中通过 `ctx.claim_event(event, plugin)` 记录认领者：命中的指令（`command:<名称>`，即使处理器选择不回复）、进行中的多轮会话（`session`）、AI 触发词（`ai`）以及已成功投递的回复（`reply`）。分发结束后 `ctx.event_settled` 钩子拿到认领集合，非空则跳过归档；`skip_handled: false` 恢复旧行为（全部归档）。`/_stats` 的 `chatdownload` 段同时给出 `received` / `archived` / `skipped`。
 - 配置见 `config.example.yaml` 的 `chatdownload` 一节；白名单 `target_users` 填 **user_openid**（不是 QQ 号），空 = 归档全部单聊。
-- 归档器本身不回消息；白名单用户的文本消息在落盘后会进框架指令总线（前缀 `#`/`/`/`@`/`＠`），由注册了指令的插件（如 reminders）认领并经调度器投递回复。
+- 归档器本身不回消息；白名单用户的消息先经过框架分发（指令、会话、AI 等），无人接管时才归档。
 - 归档器随 app 启停，状态见 `/_health` 与 `/_stats` 的 `chatdownload` 段；连接状态在 `qqws` 段（state/session/received/uptime）。
 
 **硬限制（QQ 开放平台无对应 API）**：没有历史消息补抓——离线/重启期间消息永久丢失；没有合并转发展开（`get_forward_msg` 等价物不存在）。
@@ -220,8 +221,8 @@ chatdownload 订阅其广播的 `C2C_MESSAGE_CREATE` 事件（同一份 access_t
   连接/心跳/重连/Resume，收到 dispatch 事件后广播给 `ctx.event_listeners`
   （C2C/群@消息与按钮回调同时经 hub 以 `qq_event` 广播给 SSE 订阅者，按钮回调的
   PUT /interactions 回应由网关自动完成），并登记 msg_id 供**被动回复**；
-- **其他插件都是纯消费者**：chatdownload 订阅事件做归档；reminders 等用
-  **声明式指令**做交互——彼此互不感知、可插拔；
+- **其他插件都是纯消费者**：chatdownload 在事件结算后归档（只保存未被其他插件接管的内容）；
+  reminders 等用 **声明式指令**做交互——彼此互不感知、可插拔；
 - **声明式指令（学 Koishi）**：`ctx.command("提醒", hint="<时间> <内容>",
   usage=_HELP, handler=fn, aliases=("别名",))`——按「前缀后第一个词」匹配，别名不重复出现在帮助总览，回复由框架统一发送；
   `#<指令> 帮助` 或空参数自动回 usage；**`#帮助` 总览由框架按已注册指令自动生成**，
@@ -235,11 +236,14 @@ chatdownload 订阅其广播的 `C2C_MESSAGE_CREATE` 事件（同一份 access_t
   框架统一调度，插件不自己开循环；
 - **被动回复（QQ 平台机制）**：收到用户消息后 4 分钟内的回复自动带 `msg_id/msg_seq`
   （同一条消息最多 5 条），**不占主动消息配额**；超窗自动降级主动消息；
+- **事件结算与认领（chatdownload 用）**：监听者在处理事件时可用
+  `ctx.claim_event(event, "名称")` 声明已接管；一次分发结束时 `ctx.event_settled`
+  钩子收到 `(事件类型, 事件, 认领集合)`，chatdownload 只归档认领集合为空的消息；
 - 插件元信息：模块暴露 `META = PluginMeta(name, desc, version)`，`#插件` 指令与
   `/_stats` 的 `plugins` 段展示；框架自带 `#状态`（运行摘要）与 `#插件` 指令；
 - 插件不直连 QQ 发送 API：一律走 `Dispatcher.submit` 进持久化队列，复用路由/限流/重试/回执；
 - 启用清单 `config.yaml` 的 `plugins`，缺省 `["qqws", "chatdownload", "reminders", "agents"]`
-  （顺序即事件分发顺序：归档先于指令；webchat 面板为可选加载）。
+  （顺序即插件加载顺序；归档在事件结算后执行，webchat 面板为可选加载）。
 
 ## Agent 通知卡片（agents 插件）
 
@@ -533,6 +537,7 @@ python tests/test_dispatch_order.py   # 多 target 分发顺序与保序
 python tests/test_agents.py           # Markdown 卡片/跳过特殊载荷/纯文本降级/出站观察
 python tests/test_webchat.py          # 面板鉴权/用户资料缓存/头像代理/前端 Markdown 输出（有 Node 时检查）
 python tests/test_ai.py               # 假模型接口：触发/白名单/多会话/预设/配置/联网参数/异常与分片
+python -m pytest -q tests/test_chatdownload.py  # 归档筛选：只保存未被其他插件接管/响应的消息
 python -m pytest -q tests/test_holidays.py tests/test_watchdog.py
 ```
 

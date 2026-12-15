@@ -119,7 +119,8 @@ def test_created_reminder_card_reaches_command_reply_without_changing_schedule(t
             assert "\n\n# 提醒已安排\n\n" in reply.markdown["content"]
             assert "事项：喝水" in reply.markdown["content"]
             disp = Capture()
-            context = SimpleNamespace(disp=disp, _passive_meta=lambda event: {"msg_id": "synthetic"})
+            context = SimpleNamespace(disp=disp, _passive_meta=lambda event: {"msg_id": "synthetic"},
+                                      claim_event=lambda *args, **kwargs: None)
             await PluginCtx._send_reply(context, reply, {}, title="提醒")
             n = disp.items[0]
             assert n.body == str(reply) and n.markdown == reply.markdown
@@ -159,7 +160,8 @@ def test_due_reminder_retains_rule_late_note_and_real_id(tmp_path):
 def test_other_commands_stay_plain_text_but_ai_commands_use_whale():
     async def run():
         disp = Capture()
-        context = SimpleNamespace(disp=disp, _passive_meta=lambda event: None)
+        context = SimpleNamespace(disp=disp, _passive_meta=lambda event: None,
+                                  claim_event=lambda *args, **kwargs: None)
         await PluginCtx._send_reply(context, "普通状态", {}, title="状态")
         await PluginCtx._send_reply(context, "已切换会话", {}, title="ai")
         assert disp.items[0].markdown is None

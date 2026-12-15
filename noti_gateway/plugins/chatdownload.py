@@ -1,17 +1,21 @@
 """私聊消息归档插件（chatdownload）：QQ 单聊消息实时落盘。
 
 本插件是**纯订阅者**：不持有任何 QQ 连接（WS 长连接由 qqws 插件独占），
-订阅 ctx.event_listeners 里的 C2C_MESSAGE_CREATE 事件，过滤白名单后落盘。
+订阅框架的事件结算钩子（ctx.event_settled），在每次分发结束后决定是否归档。
+
+筛选（skip_handled，默认开启）：只有**没有被其他插件接管/响应**的内容才落盘。
+框架在分发过程中通过 ctx.claim_event 记录认领者（命中的指令、进行中的多轮会话、
+AI 触发词、已投递的回复等），chatdownload 拿到认领集合后跳过非空的消息。
 
 布局（有意极简，不分子文件夹、不滚动）：
 
 - chat.txt     —— 所有文本，一行一条，直接放 data_dir 下
 - media/       —— 图片/视频/文件同一个子文件夹（文件名消毒防路径穿越）
-- events.jsonl —— 收到即写的原始事件流水（append-only，防丢账本）
+- events.jsonl —— 归档消息的原始事件流水（append-only，防丢账本）
 - error.jsonl  —— 附件下载失败记录
 
-防丢关键：**原始事件先落盘，再做附件下载等耗时操作**；指令处理（reminders 等）
-由框架在归档之后另行分发，与本插件互不影响。
+防丢关键：**原始事件先落盘，再做附件下载等耗时操作**；筛选只决定是否归档，
+不改变单条消息内部的先写后下载顺序。
 
 按需求裁剪：不补历史、不做去重、不回消息。
 硬限制（QQ 开放平台无对应 API，不是没做）：
@@ -99,6 +103,7 @@ class ChatDownloader:
         # 观测字段
         self.received = 0
         self.archived = 0
+        self.skipped = 0
 
     # ---------------- 生命周期 ----------------
 
@@ -129,17 +134,27 @@ class ChatDownloader:
         return {
             "received": self.received,
             "archived": self.archived,
+            "skipped": self.skipped,
             "queue": self._queue.qsize(),
             "data_dir": str(self.data_dir),
         }
 
-    # ---------------- 事件订阅 ----------------
+    # ---------------- 事件结算 ----------------
 
-    async def on_event(self, type_: str, d: dict) -> None:
-        """注册进 ctx.event_listeners；qqws 广播的每个 dispatch 事件都到这里。"""
+    async def on_settled(self, type_: str, d: dict, claims: frozenset[str]) -> None:
+        """事件结算钩子：本次分发无插件认领时才归档；认领者记录在日志里便于核对。"""
         if type_ != "C2C_MESSAGE_CREATE":
             return
         self.received += 1
+        if self.cfg.skip_handled and claims:
+            self.skipped += 1
+            log.info("chatdownload 跳过已被处理的消息 msg_id=%s claims=%s",
+                     d.get("id"), ",".join(sorted(claims)))
+            return
+        author = d.get("author") or {}
+        user = str(author.get("user_openid") or author.get("id") or "")
+        if not self._want_user(user):
+            return
         try:
             self._queue.put_nowait(d)
         except asyncio.QueueFull:
@@ -294,7 +309,7 @@ def setup(ctx: Any) -> None:
     if "qqws" not in ctx.cfg.plugins or not ctx.cfg.qqws.enabled:
         log.warning("chatdownload 已启用但事件流不可用（qqws 未启用），归档器不会收到任何消息")
     cd = ChatDownloader(cfg)
-    ctx.event_listeners.append(cd.on_event)
+    ctx.event_settled.append(cd.on_settled)
     ctx.on_startup.append(cd.start)
     ctx.on_shutdown.append(cd.stop)
     ctx.health_providers["chatdownload"] = cd.health

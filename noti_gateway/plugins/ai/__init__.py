@@ -438,6 +438,10 @@ class AiPlugin:
         m = _TRIGGER_RE.match(text)
         if not m:
             return
+        openid = str((event.get("author") or {}).get("user_openid") or "")
+        # 启用且准入时 AI 接管该消息（回答可能稍后由后台任务发出，先认领再处理）
+        if self.cfg.enabled and openid in self._allowed:
+            self.ctx.claim_event(event, "ai")
         recv_ts = time.time()
         reply = await self.handle(text[m.end():], event, recv_ts)
         if reply:
