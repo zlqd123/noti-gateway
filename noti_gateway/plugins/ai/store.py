@@ -184,12 +184,12 @@ class AiStore:
         if limit <= 0:
             return []
         rows = self._db.execute(
-            "SELECT role, content, metadata FROM ai_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            "SELECT role, content, metadata, ts FROM ai_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
             (session_id, limit),
         ).fetchall()
         result = []
         for row in reversed(rows):
-            item = {"role": row["role"], "content": row["content"]}
+            item = {"role": row["role"], "content": row["content"], "ts": row["ts"]}
             if row["role"] == "assistant":
                 try:
                     metadata = json.loads(row["metadata"] or "{}")

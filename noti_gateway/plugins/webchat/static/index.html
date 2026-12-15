@@ -6,7 +6,7 @@
   <!-- QQ 图片 CDN 拒绝带非 QQ 站点 Referer 的请求，去掉 Referer 即可直连 -->
   <meta name="referrer" content="no-referrer">
   <title>WebChat · NotiGateway</title>
-  <link rel="stylesheet" href="/webchat/static/app.css?v=12">
+  <link rel="stylesheet" href="/webchat/static/app.css?v=13">
 </head>
 <body>
   <header class="gate-header">
@@ -44,6 +44,25 @@
         </div>
         <button class="icon-btn" id="renameBtn" title="重命名会话（仅本地显示）" hidden>✎</button>
       </header>
+
+      <div class="msg-filter" id="msgFilter" hidden>
+        <label class="filter-field">
+          <span>发言人</span>
+          <select id="speakerFilter">
+            <option value="">全部</option>
+          </select>
+        </label>
+        <label class="filter-field">
+          <span>从</span>
+          <input type="datetime-local" id="timeFrom" step="1">
+        </label>
+        <label class="filter-field">
+          <span>到</span>
+          <input type="datetime-local" id="timeTo" step="1">
+        </label>
+        <button type="button" id="filterClear" class="filter-clear">清除筛选</button>
+        <span class="filter-count" id="filterCount"></span>
+      </div>
 
       <section class="msg-area" id="msgArea">
         <div class="load-more-wrap" id="loadMoreWrap" hidden>
@@ -99,6 +118,6 @@
   </div>
 
   <div class="toasts" id="toasts"></div>
-  <script src="/webchat/static/app.js?v=14"></script>
+  <script src="/webchat/static/app.js?v=15"></script>
 </body>
 </html>

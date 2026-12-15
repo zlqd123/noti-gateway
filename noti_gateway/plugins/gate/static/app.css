@@ -219,12 +219,25 @@ body.page-ai:has(#main:not([hidden])) { overflow:hidden; }
 .ai-welcome p { color:#81858c; font-size:14px; }
 .ai-welcome button { margin-top:15px; border-radius:22px; padding:10px 20px; }
 .page-ai #aiSessionPanel { flex:1; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+.ai-history-filter { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 32px; border-top:1px solid #eceef1; background:#fff; font-size:12px; color:#81858c; }
+.ai-history-filter .filter-field { display:flex; align-items:center; gap:5px; }
+.ai-history-filter select,
+.ai-history-filter input[type="datetime-local"] { width:auto; background:#fff; border:1px solid #e1e5ec; color:#1b1b1c; border-radius:7px; padding:3px 6px; font-size:12px; max-width:175px; }
+.ai-history-filter select:focus,
+.ai-history-filter input[type="datetime-local"]:focus { outline:none; border-color:#3964fe; box-shadow:0 0 0 2px #edf3fe; }
+.ai-history-filter button { border:1px solid #e1e5ec; border-radius:14px; padding:3px 11px; color:#61666b; background:#fff; font-size:12px; }
+.ai-history-filter button:hover { color:#3964fe; border-color:#b7c8fe; background:#f7faff; }
+.ai-history-filter #aiFilterCount { margin-left:auto; color:#81858c; }
+.ai-message[hidden] { display:none !important; }
+.ai-message-meta { display:flex; align-items:baseline; gap:8px; margin-bottom:7px; }
+.page-ai .ai-message.user .ai-message-meta { justify-content:flex-end; }
+.ai-message-time { font-size:11px; color:#9aa0a8; font-variant-numeric:tabular-nums; }
 .page-ai .ai-history { flex:1; min-height:0; max-height:none; width:100%; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; scrollbar-gutter:stable; scrollbar-width:thin; scrollbar-color:#d4d8df transparent; border:0; padding:16px 32px 28px; scroll-behavior:auto; }
 .page-ai .ai-history > .empty-state { display:flex; flex-direction:column; justify-content:center; min-height:100%; padding-bottom:70px; }
 .page-ai .ai-history > .empty-state strong { font-size:25px; font-weight:600; letter-spacing:-.5px; }
 .page-ai .ai-history > .empty-state strong::before { content:'✦'; display:block; font-size:48px; line-height:1.5; color:#3964fe; margin-bottom:5px; }
 .page-ai .ai-message { width:100%; max-width:800px; min-width:0; margin:0 auto 26px; }
-.page-ai .ai-message-label { font-size:12px; color:#81858c; margin-bottom:7px; }
+.page-ai .ai-message-label { font-size:12px; color:#81858c; margin-bottom:0; }
 .page-ai .ai-message.user { display:flex; align-items:flex-end; flex-direction:column; padding-top:10px; }
 .page-ai .ai-message.user .ai-message-label { display:none; }
 .page-ai .ai-message-content { min-width:0; padding:0; border:0; border-radius:0; background:transparent; color:#1b1b1c; font-size:16px; line-height:1.8; white-space:normal; overflow-wrap:anywhere; }
@@ -310,7 +323,7 @@ body.page-ai:has(#main:not([hidden])) { overflow:hidden; }
 .page-ai .login-panel { flex:none; width:min(420px,calc(100% - 30px)); border-color:#e6e8ed; box-shadow:0 8px 32px #4868b209; }
 .page-ai .toast { background:#fff; border-color:#e6e8ed; border-left-color:#3964fe; }
 .page-ai .toast.error { border-left-color:#d83939; }
-@media (max-width:980px) and (min-width:761px) { .page-ai .ai-layout { grid-template-columns:235px minmax(0,1fr); } .page-ai .ai-history { padding-inline:24px; } .page-ai .ai-composer-area { width:calc(100% - 40px); } }
+@media (max-width:980px) and (min-width:761px) { .page-ai .ai-layout { grid-template-columns:235px minmax(0,1fr); } .page-ai .ai-history { padding-inline:24px; } .ai-history-filter { padding-inline:24px; } .page-ai .ai-composer-area { width:calc(100% - 40px); } }
 @media (max-width:760px) {
   .page-ai .gate-header { padding:8px 13px; min-height:54px; flex-wrap:wrap; gap:6px 10px; }
   .page-ai .gate-brand { flex:1; font-size:13px; }
@@ -329,6 +342,10 @@ body.page-ai:has(#main:not([hidden])) { overflow:hidden; }
   .page-ai #aiSettingsOpen { font-size:15px; min-height:52px; padding:9px 11px; }
   .page-ai .ai-settings-icon { width:30px; height:30px; }
   .page-ai .ai-history { min-height:0; max-height:none; padding:12px 16px 18px; scrollbar-gutter:auto; }
+  .ai-history-filter { padding:7px 16px; }
+  .ai-history-filter select,
+  .ai-history-filter input[type="datetime-local"] { max-width:140px; }
+  .ai-history-filter #aiFilterCount { flex-basis:100%; margin-left:0; }
   .page-ai .ai-message { margin-bottom:24px; }
   .page-ai .ai-message-content { font-size:15px; }
   .page-ai .ai-message.user .ai-message-content { max-width:90%; }

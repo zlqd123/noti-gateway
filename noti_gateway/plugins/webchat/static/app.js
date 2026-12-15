@@ -90,6 +90,11 @@ let pendingFileUrl = null;
 let memberMap = {};          // openid -> 昵称（当前会话已见过的成员）
 let profiles = {};           // openid -> {username, avatar, allow_proactive_msg}（官方资料，会话级）
 let sending = false;         // 发送请求进行中（防连点）
+// 当前会话的消息筛选（切换会话/退出登录时重置）
+let speakerFilter = "";      // "" = 全部；"bot" = 机器人；其他为发送者 id
+let timeFrom = null;         // 起始时间（秒级时间戳，含）
+let timeTo = null;           // 结束时间（秒级时间戳，含）
+let lastRenderedDay = "";     // 消息区最后渲染的日期分隔，供实时追加判断
 
 /* -------------------------------------------------------------- 工具 */
 
@@ -107,6 +112,19 @@ function fmtDay(ts) {
   if (d.toDateString() === yesterday.toDateString()) return "昨天";
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function fmtFullTime(ts) {
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function timeTag(ts) {
+  const d = new Date(Number(ts) * 1000);
+  const text = fmtFullTime(ts);
+  const iso = Number.isNaN(d.getTime()) ? "" : d.toISOString();
+  return `<time${iso ? ` datetime="${iso}"` : ""} title="${escapeHtml(text)}">${escapeHtml(text)}</time>`;
 }
 function avatarColor(str) {
   let h = 0;
@@ -364,6 +382,7 @@ async function openChat(chat) {
   memberMap = {};
   oldestSeq = null;
   hasMore = false;
+  resetMessageFilter();
   setPendingFile(null);  // 切换会话必须清空附件，防止发错目标
   closeMentionPopup();
   $("#loadMoreWrap").hidden = true;
@@ -396,7 +415,7 @@ function proactiveBadge(profile) {
 
 function renderChatHead(chatInfo) {
   const headAv = $("#headAvatar");
-  if (!current) { $("#chatTitle").textContent = "选择一个会话"; $("#chatSub").textContent = ""; $("#renameBtn").hidden = true; headAv.hidden = true; return; }
+  if (!current) { $("#chatTitle").textContent = "选择一个会话"; $("#chatSub").textContent = ""; $("#renameBtn").hidden = true; headAv.hidden = true; $("#msgFilter").hidden = true; return; }
   const type = chatInfo ? chatInfo.type : current.split("_", 1)[0];
   $("#chatTitle").textContent = displayName(current, type, chatInfo && chatInfo.name);
   const typeText = { group: "QQ 群聊", friend: "好友私聊", dms: "群私信", guild: "频道" }[type] || type;
@@ -408,7 +427,92 @@ function renderChatHead(chatInfo) {
   if (p && p.avatar) { loadProtectedImage(headAv, p.avatar); headAv.hidden = false; }
   else headAv.hidden = true;
   $("#renameBtn").hidden = false;
+  $("#msgFilter").hidden = false;
 }
+
+/* -------------------------------------------------------------- 消息筛选 */
+
+function inputToEpoch(value) {
+  if (!value) return null;
+  const ms = new Date(value).getTime();
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function filterActive() {
+  return Boolean(speakerFilter) || timeFrom !== null || timeTo !== null;
+}
+
+function matchesFilter(m) {
+  if (speakerFilter === "bot") {
+    if (m.dir !== "out") return false;
+  } else if (speakerFilter) {
+    if (m.dir === "out" || String(m.user || "") !== speakerFilter) return false;
+  }
+  const ts = Number(m.ts);
+  if (timeFrom !== null && (!Number.isFinite(ts) || ts < timeFrom)) return false;
+  if (timeTo !== null && (!Number.isFinite(ts) || ts > timeTo)) return false;
+  return true;
+}
+
+function rebuildSpeakerOptions() {
+  const select = $("#speakerFilter");
+  if (!select) return;
+  const previous = select.value;
+  const entries = new Map([["bot", "bot（机器人）"]]);
+  for (const m of currentMsgs) {
+    if (m.dir === "out" || !m.user) continue;
+    if (!entries.has(String(m.user))) {
+      entries.set(String(m.user), m.nickname || shortId(m.user));
+    }
+  }
+  select.replaceChildren();
+  const all = document.createElement("option");
+  all.value = "";
+  all.textContent = "全部";
+  select.appendChild(all);
+  for (const [id, label] of entries) {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent = label;
+    select.appendChild(option);
+  }
+  if ([...select.options].some((option) => option.value === previous)) select.value = previous;
+  else speakerFilter = "";
+}
+
+function updateFilterCount() {
+  const el = $("#filterCount");
+  if (!el) return;
+  if (!filterActive()) {
+    el.textContent = currentMsgs.length ? `${currentMsgs.length} 条消息` : "";
+    return;
+  }
+  const shown = currentMsgs.filter(matchesFilter).length;
+  el.textContent = `已筛选 ${shown} / ${currentMsgs.length} 条`;
+}
+
+function applyFilterChange() {
+  speakerFilter = $("#speakerFilter").value;
+  timeFrom = inputToEpoch($("#timeFrom").value);
+  timeTo = inputToEpoch($("#timeTo").value);
+  renderMessages(false);
+}
+
+function resetMessageFilter() {
+  speakerFilter = "";
+  timeFrom = null;
+  timeTo = null;
+  lastRenderedDay = "";
+  const speaker = $("#speakerFilter");
+  if (speaker) speaker.value = "";
+  const from = $("#timeFrom");
+  const to = $("#timeTo");
+  if (from) from.value = "";
+  if (to) to.value = "";
+  const count = $("#filterCount");
+  if (count) count.textContent = "";
+}
+
 
 async function reloadHistory() {
   const data = await api(`/messages?chat=${encodeURIComponent(current)}&limit=100`);
@@ -416,6 +520,7 @@ async function reloadHistory() {
   rebuildMemberMap();
   hasMore = !!data.has_more;
   if (currentMsgs.length) oldestSeq = currentMsgs[0].seq;
+  rebuildSpeakerOptions();
   renderMessages();
   $("#loadMoreWrap").hidden = !hasMore;
 }
@@ -436,6 +541,7 @@ async function loadMore() {
       oldestSeq = older[0].seq;
       currentMsgs = older.concat(currentMsgs);
       rebuildMemberMap();
+      rebuildSpeakerOptions();
       renderMessages(false);
       // 前插内容后保持视口停在原消息上
       area.scrollTop = area.scrollHeight - prevHeight + prevTop;
@@ -452,18 +558,26 @@ async function loadMore() {
 function renderMessages(scrollBottom = true) {
   const list = $("#msgList");
   list.innerHTML = "";
-  let lastDay = "";
+  lastRenderedDay = "";
   for (const m of currentMsgs) {
+    if (!matchesFilter(m)) continue;
     const day = fmtDay(m.ts);
-    if (day !== lastDay) {
+    if (day !== lastRenderedDay) {
       const divider = document.createElement("div");
       divider.className = "day-divider";
       divider.textContent = day;
       list.appendChild(divider);
-      lastDay = day;
+      lastRenderedDay = day;
     }
     list.appendChild(renderMsg(m));
   }
+  if (!list.childElementCount) {
+    const empty = document.createElement("div");
+    empty.className = "filter-empty";
+    empty.textContent = filterActive() ? "没有符合筛选条件的消息" : "暂无消息";
+    list.appendChild(empty);
+  }
+  updateFilterCount();
   if (scrollBottom) scrollBottomIfNear(true);
 }
 
@@ -477,7 +591,7 @@ function renderMsg(m) {
   const div = document.createElement("div");
   div.className = "msg " + (out ? "out" : "in");
   const who = out ? "bot" : (m.nickname || shortId(m.user));
-  const meta = `${escapeHtml(who)} · ${fmtTime(m.ts)}` +
+  const meta = `${escapeHtml(who)} · ${timeTag(m.ts)}` +
     (m.msg_id ? `<span class="msg-id">#${escapeHtml(shortId(m.msg_id))}</span>` : "");
   const replyFlag = out && m.reply_to ? `<div class="reply-flag">↩ 被动回复</div>` : "";
   // 出站卡片按 markdown 还原展示；其余（用户消息、纯文本）保持原样
@@ -486,8 +600,9 @@ function renderMsg(m) {
     : renderText(m.text || "");
   const p = !out && m.user ? profiles[m.user] : null;
   const inAv = p && p.avatar ? `<img class="avatar-img" data-media-src="${escapeHtml(avatarSrc(p.avatar))}" alt="" onerror="this.remove()">` : escapeHtml(who.slice(0, 1));
+  const outAv = `<span class="bot-avatar-mark" aria-label="bot">🐳</span>`;
   div.innerHTML = `
-    <div class="msg-avatar" style="background:${avatarColor(out ? "bot" : m.user)}">${out ? "机" : inAv}</div>
+    <div class="msg-avatar" style="background:${avatarColor(out ? "bot" : m.user)}">${out ? outAv : inAv}</div>
     <div class="msg-body">
       <div class="msg-meta">${meta}</div>
       <div class="bubble">${replyFlag}${content}</div>
@@ -542,19 +657,27 @@ function renderMsg(m) {
 function appendMessage(m) {
   const area = $("#msgArea");
   const nearBottom = area.scrollHeight - area.scrollTop - area.clientHeight < 80;
-  const lastDay = currentMsgs.length ? fmtDay(currentMsgs[currentMsgs.length - 1].ts) : "";
-  const day = fmtDay(m.ts);
-  if (day !== lastDay) {
-    const divider = document.createElement("div");
-    divider.className = "day-divider";
-    divider.textContent = day;
-    $("#msgList").appendChild(divider);
-  }
+  const isNewMember = m.dir !== "out" && m.user && m.user !== "bot" && m.nickname && !memberMap[m.user];
   currentMsgs.push(m);
   if (m.dir === "in" && m.user && m.user !== "bot" && m.nickname) {
     memberMap[m.user] = m.nickname;
   }
+  if (isNewMember && document.activeElement !== $("#speakerFilter")) rebuildSpeakerOptions();
+  if (!matchesFilter(m)) {
+    updateFilterCount();
+    return;
+  }
+  $("#msgList").querySelector(".filter-empty")?.remove();
+  const day = fmtDay(m.ts);
+  if (day !== lastRenderedDay) {
+    const divider = document.createElement("div");
+    divider.className = "day-divider";
+    divider.textContent = day;
+    $("#msgList").appendChild(divider);
+    lastRenderedDay = day;
+  }
   $("#msgList").appendChild(renderMsg(m));
+  updateFilterCount();
   scrollBottomIfNear(nearBottom);
 }
 
@@ -845,6 +968,7 @@ function showTokenOverlay(errText = "", clearStored = true) {
   disconnectWS();
   chats = []; current = null; currentMsgs = []; profiles = {}; unread = {}; memberMap = {};
   replyTarget = null; hasMore = false; oldestSeq = null;
+  resetMessageFilter();
   setPendingFile(null);
   $("#chatList").replaceChildren();
   $("#msgList").replaceChildren();
@@ -909,6 +1033,13 @@ function autosize() {
 
 function bindEvents() {
   $("#search").addEventListener("input", renderChatList);
+  $("#speakerFilter").addEventListener("change", applyFilterChange);
+  $("#timeFrom").addEventListener("change", applyFilterChange);
+  $("#timeTo").addEventListener("change", applyFilterChange);
+  $("#filterClear").addEventListener("click", () => {
+    resetMessageFilter();
+    renderMessages(false);
+  });
   // 移动端返回按钮：回到会话列表
   $("#backBtn").addEventListener("click", () => {
     closeMentionPopup();

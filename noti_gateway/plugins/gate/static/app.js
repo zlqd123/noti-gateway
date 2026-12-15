@@ -77,6 +77,10 @@
   let turnSerial = 0;
   let roundThinking = false;
   let roundSearch = false;
+  // 聊天记录的发言人 / 时间段筛选（切换会话时重置）
+  let aiSpeakerFilter = "";
+  let aiTimeFrom = null;
+  let aiTimeTo = null;
   const unsavedTurns = new Map();
   const sessionDrafts = new Map();
   const overrideFields = {
@@ -622,6 +626,52 @@
     };
   }
   function durationLabel(value) { return (value / 1000).toFixed(value < 10000 ? 1 : 0) + " 秒"; }
+  function fullTime(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const d = new Date(n * 1000), pad = (v) => String(v).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+      `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+  function filterInputEpoch(value) {
+    if (!value) return null;
+    const ms = new Date(value).getTime();
+    return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+  }
+  function aiFilterActive() { return Boolean(aiSpeakerFilter) || aiTimeFrom !== null || aiTimeTo !== null; }
+  function aiFilterMatches(speaker, ts) {
+    if (aiSpeakerFilter && String(speaker || "") !== aiSpeakerFilter) return false;
+    const n = Number(ts);
+    if (aiTimeFrom !== null && (!Number.isFinite(n) || n < aiTimeFrom)) return false;
+    if (aiTimeTo !== null && (!Number.isFinite(n) || n > aiTimeTo)) return false;
+    return true;
+  }
+  function applyAIHistoryFilter() {
+    const list = $("#aiHistory");
+    if (!list) return;
+    let shown = 0, total = 0;
+    for (const article of list.querySelectorAll(".ai-message")) {
+      total += 1;
+      const visible = aiFilterMatches(article.dataset.speaker || "", article.dataset.ts);
+      article.hidden = !visible;
+      if (visible) shown += 1;
+    }
+    const count = $("#aiFilterCount");
+    if (count) count.textContent = aiFilterActive() ? `已筛选 ${shown} / ${total} 条` : (total ? `${total} 条消息` : "");
+  }
+  function readAIHistoryFilter() {
+    aiSpeakerFilter = $("#aiSpeakerFilter").value;
+    aiTimeFrom = filterInputEpoch($("#aiTimeFrom").value);
+    aiTimeTo = filterInputEpoch($("#aiTimeTo").value);
+    applyAIHistoryFilter();
+  }
+  function resetAIHistoryFilter() {
+    aiSpeakerFilter = ""; aiTimeFrom = null; aiTimeTo = null;
+    const speaker = $("#aiSpeakerFilter"), from = $("#aiTimeFrom"), to = $("#aiTimeTo");
+    if (speaker) speaker.value = "";
+    if (from) from.value = "";
+    if (to) to.value = "";
+  }
   function nearHistoryBottom() {
     const list = $("#aiHistory");
     return list.scrollHeight - list.clientHeight - list.scrollTop < 110;
@@ -646,9 +696,19 @@
     }
     return list;
   }
-  function makeMessage(role, content, metadata = null) {
+  function makeMessage(role, content, metadata = null, ts = null) {
     const article = textNode("article", "", "ai-message " + role);
-    article.append(textNode("div", { user: "你", assistant: "Noti AI", system: "系统" }[role], "ai-message-label"));
+    article.dataset.speaker = role;
+    article.dataset.ts = Number.isFinite(Number(ts)) && Number(ts) > 0 ? String(Number(ts)) : "";
+    const meta = textNode("div", "", "ai-message-meta");
+    meta.append(textNode("div", { user: "你", assistant: "Noti AI", system: "系统" }[role], "ai-message-label"));
+    const stamp = fullTime(ts);
+    if (stamp) {
+      const time = textNode("time", stamp, "ai-message-time");
+      time.title = stamp;
+      meta.append(time);
+    }
+    article.append(meta);
     const reasoning = textNode("details", "", "ai-reasoning");
     const summary = textNode("summary", "思考过程");
     const reasoningText = textNode("div", "", "ai-reasoning-content");
@@ -684,8 +744,8 @@
   function appendTurnView(turn) {
     const list = $("#aiHistory");
     list.querySelector(".empty-state")?.remove();
-    turn.userView = makeMessage("user", turn.text);
-    turn.view = makeMessage("assistant", turn.answer);
+    turn.userView = makeMessage("user", turn.text, null, turn.startedAtEpoch);
+    turn.view = makeMessage("assistant", turn.answer, null, turn.startedAtEpoch);
     turn.userView.article.dataset.turnId = String(turn.id); turn.view.article.dataset.turnId = String(turn.id);
     const retry = textNode("button", "重试本条消息", "quiet compact ai-retry"); retry.type = "button"; retry.hidden = true;
     turn.view.turn = turn;
@@ -693,6 +753,7 @@
     turn.view.retry = retry; turn.view.bottom.append(retry);
     list.append(turn.userView.article, turn.view.article);
     renderTurn(turn);
+    applyAIHistoryFilter();
   }
   function renderTurn(turn) {
     if (!turn.view?.article.isConnected || String(selected) !== String(turn.sid)) return;
@@ -722,11 +783,12 @@
     list.replaceChildren();
     for (const message of history) {
       const role = message.role === "user" ? "user" : message.role === "assistant" ? "assistant" : "system";
-      const view = makeMessage(role, typeof message.content === "string" ? message.content : "[暂不支持的消息格式]", message.metadata);
+      const view = makeMessage(role, typeof message.content === "string" ? message.content : "[暂不支持的消息格式]", message.metadata, message.ts);
       list.append(view.article);
     }
     for (const turn of unsavedTurns.get(String(selected)) || []) appendTurnView(turn);
     if (!list.children.length) empty(list, "今天有什么可以帮你？", "发送消息，开始这段对话。");
+    applyAIHistoryFilter();
     followHistory(follow);
   }
   function ownsTurn(turn) {
@@ -842,7 +904,7 @@
     if (previous && (String(previous.sid) !== String(id) || !["failed", "stopped"].includes(previous.state))) return;
     // A retry gets a new attempt object; late reads/finally from an aborted attempt can never own it.
     const turn = previous ? { id: previous.id, sid: previous.sid, text: previous.text, thinking: previous.thinking, search: previous.search, userView: previous.userView, view: previous.view } : { id: ++turnSerial, sid: id, text, thinking: roundThinking, search: roundSearch };
-    Object.assign(turn, { answer: "", reasoning: "", tools: [], metadata: cleanMetadata(null), error: "", phaseMessage: "等待回应…", state: "streaming", done: false, startedAt: performance.now(), reasoningStarted: null, reasoningEnded: null, controller: new AbortController(), epoch, token: sessionToken, streamEpoch: ++streamEpoch, frame: null });
+    Object.assign(turn, { answer: "", reasoning: "", tools: [], metadata: cleanMetadata(null), error: "", phaseMessage: "等待回应…", state: "streaming", done: false, startedAt: performance.now(), startedAtEpoch: previous?.startedAtEpoch ?? Date.now() / 1000, reasoningStarted: null, reasoningEnded: null, controller: new AbortController(), epoch, token: sessionToken, streamEpoch: ++streamEpoch, frame: null });
     activeTurn = turn; aiSending = true;
     const follow = nearHistoryBottom();
     if (!previous) {
@@ -912,6 +974,7 @@
     aiLoading = true;
     selected = id;
     detail = null;
+    resetAIHistoryFilter();
     $("#aiSessionPanel").hidden = false;
     $("#aiNoSession").hidden = true;
     if (!preserveDraft) $("#aiMessage").value = sessionDrafts.get(String(id)) || "";
@@ -1401,6 +1464,10 @@
       finally { button.disabled = remindersAvailable !== true; button.textContent = "创建提醒"; }
     });
     $("#aiSessionsRefresh").addEventListener("click", () => refreshSessions());
+    $("#aiSpeakerFilter").addEventListener("change", readAIHistoryFilter);
+    $("#aiTimeFrom").addEventListener("change", readAIHistoryFilter);
+    $("#aiTimeTo").addEventListener("change", readAIHistoryFilter);
+    $("#aiFilterClear").addEventListener("click", () => { resetAIHistoryFilter(); applyAIHistoryFilter(); });
     $("#aiNewForm").addEventListener("submit", async (event) => {
       event.preventDefault();
       if (aiSending || aiMutating || aiLoading || configSaving || providerSaving || modelSaving || providersLoading || configLoading) return;

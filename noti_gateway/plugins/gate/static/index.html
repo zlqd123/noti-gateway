@@ -176,6 +176,20 @@
             <p id="aiEffective" class="small muted effective-summary"></p>
             <p id="aiSessionSettingsStatus" class="feedback" role="status"></p>
             </div>
+            <div class="ai-history-filter" id="aiHistoryFilter">
+              <label class="filter-field"><span>发言人</span>
+                <select id="aiSpeakerFilter">
+                  <option value="">全部</option>
+                  <option value="user">你</option>
+                  <option value="assistant">Noti AI</option>
+                  <option value="system">系统</option>
+                </select>
+              </label>
+              <label class="filter-field"><span>从</span><input type="datetime-local" id="aiTimeFrom" step="1"></label>
+              <label class="filter-field"><span>到</span><input type="datetime-local" id="aiTimeTo" step="1"></label>
+              <button type="button" id="aiFilterClear" class="quiet compact">清除筛选</button>
+              <span id="aiFilterCount" class="small muted"></span>
+            </div>
             <div id="aiHistory" class="ai-history" aria-label="聊天历史" role="log" aria-live="polite" aria-relevant="additions text"></div>
             <div class="ai-composer-area">
               <p id="aiSessionStatus" class="feedback ai-session-status" role="status"></p>

@@ -149,7 +149,9 @@ def test_real_chat_client_to_gate_stream(tmp_path):
         metadata = events[-1]['metadata']
         assert metadata['streamed'] is True and metadata['thinking_ms'] >= 0 and metadata['tools'] == []
         detail = client.get(f'/gate/api/ai/sessions/{sid}').json()
-        assert detail['history'][-1] == {'role': 'assistant', 'content': '整合答复。', 'metadata': metadata}
+        last = detail['history'][-1]
+        assert isinstance(last.get('ts'), float)
+        assert {k: v for k, v in last.items() if k != 'ts'} == {'role': 'assistant', 'content': '整合答复。', 'metadata': metadata}
         assert len(calls) == 1 and not disp.submits and not service.ai_busy
     finally:
         asyncio.run(transport_client.aclose())
@@ -322,7 +324,9 @@ def test_additive_store_migration_and_atomic_pairs(tmp_path):
     try:
         session = store.create('test', 'test')
         assert session['id'] == 1
-        assert store.history_detail(1, 10) == [{'role': 'user', 'content': 'old'}]
+        old_rows = store.history_detail(1, 10)
+        assert [(row['role'], row['content']) for row in old_rows] == [('user', 'old')]
+        assert isinstance(old_rows[0]['ts'], float)
         store.append_pair(1, 'new', 'answer', {'version': 1, 'reasoning': 'observed', 'thinking_ms': 5})
         assert store.history_detail(1, 10)[-1]['metadata']['thinking_ms'] == 5
         assert all(set(row) == {'role', 'content'} for row in store.history(1, 10))
