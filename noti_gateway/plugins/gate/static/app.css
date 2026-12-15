@@ -219,19 +219,19 @@ body.page-ai:has(#main:not([hidden])) { overflow:hidden; }
 .ai-welcome p { color:#81858c; font-size:14px; }
 .ai-welcome button { margin-top:15px; border-radius:22px; padding:10px 20px; }
 .page-ai #aiSessionPanel { flex:1; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
-.ai-history-filter { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 32px; border-top:1px solid #eceef1; background:#fff; font-size:12px; color:#81858c; }
+.ai-history-filter { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 32px; border-top:1px solid var(--line); background:var(--bg); font-size:12px; color:var(--muted); }
 .ai-history-filter .filter-field { display:flex; align-items:center; gap:5px; }
 .ai-history-filter select,
-.ai-history-filter input[type="datetime-local"] { width:auto; background:#fff; border:1px solid #e1e5ec; color:#1b1b1c; border-radius:7px; padding:3px 6px; font-size:12px; max-width:175px; }
+.ai-history-filter input[type="datetime-local"] { width:auto; background:var(--surface); border:1px solid var(--line); color:var(--text); border-radius:7px; padding:3px 6px; font-size:12px; max-width:175px; }
 .ai-history-filter select:focus,
-.ai-history-filter input[type="datetime-local"]:focus { outline:none; border-color:#3964fe; box-shadow:0 0 0 2px #edf3fe; }
-.ai-history-filter button { border:1px solid #e1e5ec; border-radius:14px; padding:3px 11px; color:#61666b; background:#fff; font-size:12px; }
-.ai-history-filter button:hover { color:#3964fe; border-color:#b7c8fe; background:#f7faff; }
-.ai-history-filter #aiFilterCount { margin-left:auto; color:#81858c; }
+.ai-history-filter input[type="datetime-local"]:focus { outline:none; border-color:var(--accent); box-shadow:none; }
+.ai-history-filter button { border:1px solid var(--line); border-radius:14px; padding:3px 11px; color:var(--muted); background:var(--surface); font-size:12px; }
+.ai-history-filter button:hover { color:var(--accent); border-color:var(--accent); background:var(--raised); }
+.ai-history-filter #aiFilterCount { margin-left:auto; color:var(--muted); }
 .ai-message[hidden] { display:none !important; }
 .ai-message-meta { display:flex; align-items:baseline; gap:8px; margin-bottom:7px; }
 .page-ai .ai-message.user .ai-message-meta { justify-content:flex-end; }
-.ai-message-time { font-size:11px; color:#9aa0a8; font-variant-numeric:tabular-nums; }
+.ai-message-time { font-size:11px; color:var(--muted); font-variant-numeric:tabular-nums; }
 .page-ai .ai-history { flex:1; min-height:0; max-height:none; width:100%; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; scrollbar-gutter:stable; scrollbar-width:thin; scrollbar-color:#d4d8df transparent; border:0; padding:16px 32px 28px; scroll-behavior:auto; }
 .page-ai .ai-history > .empty-state { display:flex; flex-direction:column; justify-content:center; min-height:100%; padding-bottom:70px; }
 .page-ai .ai-history > .empty-state strong { font-size:25px; font-weight:600; letter-spacing:-.5px; }
