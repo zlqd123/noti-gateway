@@ -123,6 +123,42 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data)); // {"event_id":"...","que
 
 `qq_event` 事件负载：`{"event": "INTERACTION_CREATE", "bot": "<appid>", "data": {原始 dispatch}}`。监听类调用方订阅它即可实现"按钮点击 → 本地动作"的零直连闭环，完整示例见 `platform/zcode/qq-bot-listener.py`。
 
+## 密钥用途与密钥管理页
+
+`keys.conf` 每行可写 `scope=push`、`scope=receive` 或两者（省略 = 两者皆可，兼容旧表）：
+
+- `push`：发送与入站（`/n`、`/hook`、`/ws`、`/u`、`/f`、`/v1/compose`、`/schedule`）
+- `receive`：设备订阅与收件箱（`/v1/*` 的读取、`/stream`）
+
+`/gate/keys` 提供 Web 管理（先过 TOTP，再过固定密码）：两栏展示推送/接收密钥，可拖动或点箭头切换用途、启用/停用、删除，也可以输入名称与 ≥6 位字母数字口令生成新密钥（PBKDF2-HMAC-SHA256，盐 = 毫秒时间戳 + 随机后缀）。改动写回 `keys.conf` 后立即生效，无需重启。
+
+固定密码配置：
+
+```bash
+python -m noti_gateway.keyadmin hash-password   # 输出 pbkdf2_sha256$...
+# 填进 config.yaml:
+# keyadmin: {enabled: true, password_hash: "pbkdf2_sha256$...", unlock_minutes: 30}
+```
+
+## Android 设备收件箱（/v1）
+
+自建推送：Android 设备主动连网关（SSE 长连接 + 游标补课），**不用 FCM、不用厂商推送**。设备既是路由上的 `type: device` target，也是订阅者；离线消息留在收件箱，重连不丢。
+
+```yaml
+targets:
+  - id: device:all
+    type: device
+    device: "*"          # 设备 id / group:<名> / cap:<能力> / *
+
+routes:
+  - source: [dsh, zcode]
+    targets: [device:all]
+```
+
+接口：`/v1/devices/register|me|revoke`、`/v1/inbox`、`/v1/stream`（SSE）、`/v1/ack`、`/v1/sources`、`/v1/actions/{event_id}`、`/v1/compose`。鉴权同 HMAC v1，设备接口额外带 `X-Device-Id`；`/_receipt/{event_id}` 会列出每台设备的 accepted/acked 时间。完整协议见 [接入文档.md](接入文档.md) §9。
+
+客户端为同目录的 `noti-android`：SSE 前台服务（`remoteMessaging`）、本地收件箱、焦点通知/任务岛、桌面小组件、卡片渲染与 WorkManager 兜底。
+
 ## 文件与消息投递（对接 QQ）
 
 **接收入口**（多种形态，统一持久化后转换发送）：

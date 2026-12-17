@@ -11,6 +11,12 @@ auth:
   allow_query_token: true
   # 可选：来源 IP 白名单（支持 CIDR）
   ip_allow: []
+  # keys.conf 里每行可选 scope=push / receive / push,receive：
+  #   push    = 发送与入站（/n、/hook、/ws、/u、/f、/v1/compose、/schedule）
+  #   receive = 设备订阅与收件箱（/v1/stream、/v1/inbox、/v1/ack、/v1/sources、
+  #             /v1/actions、/v1/devices、/stream）
+  #   省略 = 两者皆可（兼容旧密钥表）
+  keys_file: "keys.conf"
 
 limits:
   per_source_per_minute: 60
@@ -38,6 +44,28 @@ ingest:
   ws_send_timeout: 10.0     # 给单个 WS 客户端回包的超时秒，超时断开该客户端
   sse_keepalive: 15.0       # SSE 注释心跳间隔秒
   sse_buffer: 256           # 每个订阅者的队列长度，满则丢消息不阻塞网关
+
+# Android 设备收件箱（/v1/*）：自建长连接，不经 FCM / 厂商推送
+devices:
+  enabled: true
+  retention_days: 30          # 已 ack 消息保留天数
+  max_rows_per_device: 10000  # 每设备硬上限
+  stream_buffer: 256          # 每条 SSE 连接队列长度，满则要求客户端 resync
+  heartbeat: 15.0             # SSE 注释心跳间隔秒（客户端 45s 无数据判死）
+  replay_max: 500             # 单次连接最多回放条数，超出让客户端走 /v1/inbox
+  max_devices: 64
+  categories:                 # source -> category 覆盖（默认见 noti_gateway/cards.py）
+    dsh: agent
+    zcode: agent
+    ci: ci
+
+# /gate/keys 密钥管理页：TOTP 之外再加一道固定密码
+keyadmin:
+  enabled: true
+  # 生成：python -m noti_gateway.keyadmin hash-password
+  # 留空 = 页面提示「未配置固定密码」并拒绝管理操作
+  password_hash: ""
+  unlock_minutes: 30          # 解锁令牌有效期
 
 qq:
   app_id: ""
@@ -77,14 +105,30 @@ targets:
     # ping_payload: '{"action":"ping","echo":"hb"}'   # OneBot 之类可配
     # enabled: false
 
+  # --- Android 设备收件箱（App 用 /v1/* 订阅；这里定义扇出目标）---
+  # device 选择器：设备 id / group:<分组名> / cap:<能力> / "*"
+  - id: device:all
+    type: device
+    device: "*"                 # 所有已注册且未注销的设备
+    min_level: debug            # 低于此级别不写收件箱
+    categories: []              # 空 = 不按分类过滤
+    rate_per_minute: 120
+  # - id: device:phone
+  #   type: device
+  #   device: "group:phone"     # 只发手机分组
+
 routes:
   # 按顺序匹配，第一条命中即生效；务必把 source:"*" 放最后兜底
   - source: ci                 # 匹配 X-Source 头声明的来源
     level: [error, warn]
     targets: [qq:default]
 
+  # Agent 通知同时进 QQ 与所有 Android 设备
+  - source: [dsh, zcode, opencode, workbuddy]
+    targets: [qq:default, device:all]
+
   - source: ["*"]              # 兜底
-    targets: [qq:default, hook:example]
+    targets: [qq:default, hook:example, device:all]
 
 # 插件清单（noti_gateway/plugins/ 下的模块名），顺序即事件分发顺序：
 # qqws 独占 QQ 长连接并广播事件流，chatdownload 归档在前，命令类插件在后
