@@ -22,6 +22,7 @@ import hmac
 import ipaddress
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from fastapi import Request, WebSocket
 
@@ -39,6 +40,14 @@ class AuthError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+@dataclass(frozen=True)
+class Principal:
+    """验签命中的调用方身份：密钥 id、归属来源与用途。"""
+    id: str
+    source: str
+    scopes: frozenset[str]
 
 
 def _b(s: str) -> bytes:
@@ -90,7 +99,7 @@ def _prune_nonces(now: float) -> None:
         _NONCE.pop(k, None)
 
 
-def _hmac_source(get_hdr: Callable[[str], str], method: str, path: str, raw: bytes, creds: list[Cred], window: int, strict: bool) -> str:
+def _hmac_principal(get_hdr: Callable[[str], str], method: str, path: str, raw: bytes, creds: list[Cred], window: int, strict: bool, required_scope: str | None = None) -> Principal:
     """HMAC v1 验签并返回 source。``get_hdr(name)`` 读取签名头，HTTP 与 WebSocket 复用。"""
     sig_hdr = (get_hdr("x-noti-signature") or "").strip()
     if not sig_hdr:
@@ -134,6 +143,10 @@ def _hmac_source(get_hdr: Callable[[str], str], method: str, path: str, raw: byt
     if matched is None:
         raise AuthError(401, "signature mismatch")
 
+    # 用途分离：推送密钥不能订阅收件箱，接收密钥不能发送。旧密钥无 scope 字段 = 两者皆可。
+    if not matched.allows(required_scope):
+        raise AuthError(403, f"key '{matched.id}' lacks scope '{required_scope}'")
+
     # nonce 防重放（同一密钥 + nonce 窗口内只放一次）
     key = f"{matched.id}:{nonce}"
     now2 = time.time()
@@ -146,20 +159,25 @@ def _hmac_source(get_hdr: Callable[[str], str], method: str, path: str, raw: byt
     declared = (get_hdr("x-source") or "").strip()[:64]
     if strict and declared and declared != src:
         raise AuthError(403, f"source mismatch: declared {declared}, key {src}")
-    return src
+    return Principal(id=matched.id, source=src, scopes=matched.scopes)
 
 
-def check_request(req: Request, cfg: AuthCfg, raw: bytes = b"") -> str:
-    """HTTP 请求鉴权（HMAC 签名是唯一通道），返回 source。
-
-    ``raw`` 为已读出的原始请求体（HMAC 对其签名；GET 端点传空字节即可）。
-    """
+def check_request_principal(req: Request, cfg: AuthCfg, raw: bytes = b"", scope: str | None = None) -> Principal:
+    """同 check_request，但返回完整 Principal（whoami 之类需要 scopes 的场景）。"""
     ip = _client_ip(req)
     if not _ip_allowed(ip, cfg.ip_allow):
         raise AuthError(403, f"ip {ip} not allowed")
-
     creds = load_creds(cfg.keys_file) if getattr(cfg, "keys_file", "") else []
-    return _hmac_source(req.headers.get, req.method or "GET", req.url.path or "/", raw, creds, cfg.hmac_window_sec, cfg.strict_source)
+    return _hmac_principal(req.headers.get, req.method or "GET", req.url.path or "/", raw, creds, cfg.hmac_window_sec, cfg.strict_source, scope)
+
+
+def check_request(req: Request, cfg: AuthCfg, raw: bytes = b"", scope: str | None = None) -> str:
+    """HTTP 请求鉴权（HMAC 签名是唯一通道），返回 source。
+
+    ``raw`` 为已读出的原始请求体（HMAC 对其签名；GET 端点传空字节即可）。
+    ``scope`` 为 ``push`` 或 ``receive``，用于区分发送与接收密钥。
+    """
+    return check_request_principal(req, cfg, raw, scope).source
 
 
 _WS_SIG_Q = {
@@ -171,7 +189,7 @@ _WS_SIG_Q = {
 }
 
 
-def check_websocket(ws: WebSocket, cfg: AuthCfg) -> str:
+def check_websocket(ws: WebSocket, cfg: AuthCfg, scope: str | None = None) -> str:
     """WebSocket 握手鉴权：握手即 GET 空体请求，按 HMAC v1 验签，返回 source。
 
     浏览器无法自定义 WebSocket 握手请求头，签名头可用查询串
@@ -189,7 +207,7 @@ def check_websocket(ws: WebSocket, cfg: AuthCfg) -> str:
         return (ws.query_params.get(qn) or "") if qn else ""
 
     creds = load_creds(cfg.keys_file) if getattr(cfg, "keys_file", "") else []
-    src = _hmac_source(get_hdr, "GET", ws.url.path or "/ws", b"", creds, cfg.hmac_window_sec, cfg.strict_source)
+    principal = _hmac_principal(get_hdr, "GET", ws.url.path or "/ws", b"", creds, cfg.hmac_window_sec, cfg.strict_source, scope)
     # 显式 X-Source / ?source= 可声明归属（与旧版一致），缺省取密钥归属
     declared = (ws.headers.get("x-source") or ws.query_params.get("source") or "").strip()[:64]
-    return (declared or src)[:64]
+    return (declared or principal.source)[:64]

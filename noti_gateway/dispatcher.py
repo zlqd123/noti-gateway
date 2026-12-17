@@ -15,6 +15,7 @@ import random
 import time
 from typing import Any
 
+from .cards import enrich
 from .config import Config
 from .models import Notification, SendResult, fail
 from .ratelimit import Deduper, RateLimiter
@@ -32,13 +33,15 @@ class SubmitError(Exception):
 
 class Dispatcher:
     def __init__(self, cfg: Config, store: Store, reg: Registry, hub=None,
-                 middleware: list | None = None) -> None:
+                 middleware: list | None = None, key_filters=None) -> None:
         self.cfg = cfg
         self.store = store
         self.reg = reg
         self.hub = hub  # 可选事件总线：有则向 SSE /stream 订阅者广播
         # 通知中间件：入队前依次调用，可改写通知或返回 None 丢弃（见 plugins.agents）
         self.middleware = middleware if middleware is not None else []
+        # 按 HMAC 密钥（source）配置的通知过滤；文件改动实时生效
+        self.key_filters = key_filters
         self.source_limiter = RateLimiter(cfg.limits.per_source_per_minute)
         self.target_limiters: dict[str, RateLimiter] = {
             t.id: RateLimiter(t.limit(cfg.limits.per_target_per_minute), cfg.limits.per_target_per_day)
@@ -59,6 +62,7 @@ class Dispatcher:
             "failed": 0,
             "dead": 0,
             "suppressed": 0,
+            "filtered": 0,
             "rate_limited": 0,
             "deferred": 0,
             "dropped": 0,
@@ -102,6 +106,18 @@ class Dispatcher:
                 self.counters["dropped"] += 1
                 self._pub("dropped", {"event_id": event_id, "reason": "middleware"})
                 return {"queued": False, "dropped": True, "event_id": event_id}
+
+        # 卡片/分类归一化：在所有入口与中间件之后统一补齐（幂等）
+        n = enrich(n, self.cfg.devices.categories)
+
+        # 按 HMAC 密钥的通知过滤（/gate/keys 配置，实时生效）
+        if self.key_filters is not None and not self.key_filters.allowed(n):
+            self.counters["filtered"] += 1
+            self._pub("filtered", {
+                "event_id": event_id, "source": n.source,
+                "category": n.category, "level": n.level,
+            })
+            return {"queued": False, "filtered": True, "event_id": event_id}
 
         # dedup=False 供定时提醒等「用户主动创建的离散事件」使用，避免被告警风暴窗口吞掉
         if dedup and self.deduper and self.deduper.seen(n.dedup_key):
@@ -157,6 +173,10 @@ class Dispatcher:
         target = self.reg.get(tid)
         if target is None:
             return fail(tid, 0, "target not found", retryable=False)
+        # 按目标配置的过滤（keys.filters.json 的 target:<id>，见 /gate/keys）
+        if self.key_filters is not None and not self.key_filters.allowed_target(tid, n):
+            self.counters["filtered"] += 1
+            return ok(tid, "filtered by key config")
         limiter = self.target_limiters.get(tid)
         if limiter is not None:
             allowed, reason = limiter.allow(tid)

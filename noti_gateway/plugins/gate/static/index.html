@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="same-origin">
   <title>NotiGateway</title>
-  <link rel="stylesheet" href="/gate/static/app.css?v=9">
-  <script src="/gate/static/app.js?v=8" defer></script>
+  <link rel="stylesheet" href="/gate/static/app.css?v=11">
+  <script src="/gate/static/app.js?v=10" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳到主要内容</a>
@@ -17,6 +17,7 @@
       <a href="/gate/webchat">WebChat</a>
       <a href="/gate/reminders" data-page="reminders">提醒</a>
       <a href="/gate/ai" data-page="ai">AI</a>
+      <a href="/gate/keys" data-page="keys">密钥</a>
     </nav>
     <button id="logout" class="quiet compact" type="button" hidden>退出登录</button>
   </header>
@@ -258,9 +259,94 @@
         <footer class="ai-settings-footer">聊天界面参考 <a href="https://github.com/deepseek-ai/chat-demo" target="_blank" rel="noopener noreferrer">DeepSeek chat-demo</a> · <a href="/gate/static/chat-demo.LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></footer>
       </dialog>
     </section>
+
+    <section id="keysPage" data-view="keys" hidden>
+      <div class="page-heading">
+        <div><div class="eyebrow">安全</div><h1>HMAC 密钥</h1><p class="muted">推送与接收分离；保存后立即生效，无需重启网关。</p></div>
+        <button id="keysReload" type="button">刷新</button>
+      </div>
+
+      <section id="keysLocked" class="card" aria-labelledby="keysUnlockTitle">
+        <h2 id="keysUnlockTitle">固定密码</h2>
+        <p class="muted">动态码已通过。密钥管理还需要输入固定密码。</p>
+        <form id="keysUnlockForm" class="stack" autocomplete="off">
+          <label for="keysPassword">固定密码</label>
+          <input id="keysPassword" type="password" autocomplete="current-password" required>
+          <button id="keysUnlockSubmit" class="primary" type="submit">解锁</button>
+          <p id="keysUnlockStatus" class="feedback" role="status"></p>
+        </form>
+        <p id="keysNotConfigured" class="notice" hidden>服务端还没配置固定密码：把 <code>python -m noti_gateway.keyadmin hash-password</code> 的输出填进 config.yaml 的 <code>keyadmin.password_hash</code>。</p>
+      </section>
+
+      <div id="keysPanel" hidden>
+        <section class="card" aria-labelledby="keysListTitle">
+          <div class="section-heading"><div><h2 id="keysListTitle">现有密钥</h2><p class="small muted">密钥不回显，只显示前后各 4 位。拖动卡片到另一栏，或点箭头，即可切换用途。</p></div></div>
+          <p id="keysListStatus" class="feedback" role="status"></p>
+          <div id="keysList" class="keys-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="keysCreateTitle">
+          <h2 id="keysCreateTitle">生成新密钥</h2>
+          <form id="keysCreateForm" class="stack" autocomplete="off" novalidate>
+            <label for="keysName">名称</label>
+            <input id="keysName" maxlength="64" placeholder="例如：手机接收">
+            <label for="keysScope">用途</label>
+            <select id="keysScope">
+              <option value="receive">接收（设备订阅/收件箱）</option>
+              <option value="push">推送（发送/入站）</option>
+              <option value="push,receive">推送 + 接收</option>
+            </select>
+            <label for="keysPassphrase">生成口令（至少 6 位字母数字）</label>
+            <input id="keysPassphrase" type="password" placeholder="至少 6 位，仅字母和数字">
+            <p class="small muted">服务端以口令和当前毫秒时间戳为盐，经 PBKDF2-HMAC-SHA256 派生密钥；明文口令不落盘。</p>
+            <button id="keysCreateSubmit" class="primary" type="submit">生成并写入</button>
+            <p id="keysCreateStatus" class="feedback" role="status"></p>
+          </form>
+          <div id="keysNewSecret" class="notice success" hidden></div>
+        </section>
+
+        <section class="card" aria-labelledby="qqBotTitle">
+          <div class="section-heading"><div><h2 id="qqBotTitle">QQ 机器人（双端）</h2><p class="small muted">既是发送端也是接收端。凭据只显示掩码；改配置写回 config.yaml，需重启网关。</p></div></div>
+          <p id="qqStatus" class="feedback" role="status"></p>
+          <div id="qqBots" class="keys-list"></div>
+        </section>
+      </div>
+    </section>
   </main>
 
   <dialog id="confirmDialog" aria-labelledby="confirmTitle"><form method="dialog"><h2 id="confirmTitle">确认操作</h2><p id="confirmText"></p><div class="actions dialog-actions"><button value="cancel" autofocus>返回</button><button id="confirmAccept" class="danger" value="confirm">确认</button></div></form></dialog>
+  <dialog id="qqEditDialog" aria-labelledby="qqEditTitle">
+    <form method="dialog">
+      <h2 id="qqEditTitle">编辑</h2>
+      <p id="qqEditTarget" class="small muted"></p>
+      <div id="qqEditFields" class="stack"></div>
+      <p id="qqEditStatus" class="feedback" role="status"></p>
+      <div class="actions dialog-actions">
+        <button id="qqEditCancel" type="button">取消</button>
+        <button id="qqEditSave" type="button" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="keysFilterDialog" aria-labelledby="keysFilterTitle">
+    <form method="dialog">
+      <h2 id="keysFilterTitle">通知过滤</h2>
+      <p id="keysFilterTarget" class="small muted"></p>
+      <label for="keysFilterLevel">最低级别</label>
+      <select id="keysFilterLevel"><option value="debug">debug</option><option value="info">info</option><option value="warn">warn</option><option value="error">error</option></select>
+      <span class="filter-label">允许的分类（不选 = 全部）</span>
+      <div id="keysFilterCategories" class="check-grid"></div>
+      <span class="filter-label">屏蔽的来源（不选 = 不屏蔽）</span>
+      <div id="keysFilterMuted" class="check-grid"></div>
+      <label class="switch-row"><input id="keysFilterEnabled" type="checkbox" checked><span><strong>启用过滤</strong><span class="small muted">关闭后该密钥的通知全部不再投递</span></span></label>
+      <p id="keysFilterStatus" class="feedback" role="status"></p>
+      <div class="actions dialog-actions">
+        <button id="keysFilterCancel" type="button">取消</button>
+        <button id="keysFilterSave" type="button" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toasts" class="toasts" aria-live="polite"></div>
   <noscript><p class="notice">此工作台需要启用 JavaScript 才能登录和管理。不会在此页面加载任何第三方脚本。</p></noscript>
 </body>

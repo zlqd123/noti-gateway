@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import empty_receive
 
+from ... import keyadmin
+from ... import qqadmin
 from ...config import AiCfg
 from .. import PluginCtx
 from . import models as model_catalog
@@ -824,6 +827,8 @@ class GateService:
 
         AUTH = Depends(auth)
 
+        @app.get("/gate/keys", include_in_schema=False)
+        @app.get("/gate/keys/", include_in_schema=False)
         @app.get("/gate/ai", include_in_schema=False)
         @app.get("/gate/ai/", include_in_schema=False)
         @app.get("/gate/reminders", include_in_schema=False)
@@ -833,6 +838,8 @@ class GateService:
         async def gate_index() -> FileResponse:
             return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
+        @app.head("/gate/keys", include_in_schema=False)
+        @app.head("/gate/keys/", include_in_schema=False)
         @app.head("/gate/ai", include_in_schema=False)
         @app.head("/gate/ai/", include_in_schema=False)
         @app.head("/gate/reminders", include_in_schema=False)
@@ -956,6 +963,233 @@ class GateService:
             if row is None:
                 raise HTTPException(status_code=404, detail="进行中的提醒不存在")
             return {"ok": True, "id": int(row["id"])}
+
+        # ---------------- HMAC 密钥管理（TOTP + 固定密码） ----------------
+
+        def _keys_path() -> str:
+            path = self.cfg.auth.keys_file
+            if not path:
+                raise HTTPException(status_code=503, detail="未配置密钥表 keys_file")
+            return path
+
+        def _require_keyadmin() -> None:
+            if not self.cfg.keyadmin.enabled:
+                raise HTTPException(status_code=404, detail="密钥管理未启用")
+            if not self.cfg.keyadmin.password_hash:
+                raise HTTPException(status_code=503, detail="固定密码未配置（keyadmin.password_hash）")
+
+        def _unlock(request: Request) -> None:
+            _require_keyadmin()
+            token = request.headers.get("X-Keys-Token") or ""
+            if not keyadmin.verify_unlock(
+                self.cfg.keyadmin.password_hash, token, self.cfg.keyadmin.unlock_minutes
+            ):
+                raise HTTPException(status_code=401, detail="需要固定密码解锁")
+
+        _FAILS: dict[str, list[float]] = {}
+
+        def _throttle(ip: str) -> None:
+            now = time.time()
+            recent = [t for t in _FAILS.get(ip, []) if now - t < 300]
+            _FAILS[ip] = recent
+            if len(recent) >= 5:
+                raise HTTPException(status_code=429, detail="尝试过多，请 5 分钟后再试")
+
+        def _valid_kid(kid: str) -> str:
+            if not (kid and len(kid) <= 64 and all(c.isalnum() or c in "-_" for c in kid)):
+                raise HTTPException(status_code=400, detail="密钥 id 格式不正确")
+            return kid
+
+        @app.post("/gate/api/keys/unlock", dependencies=[AUTH])
+        async def keys_unlock(request: Request) -> JSONResponse:
+            _require_keyadmin()
+            ip = request.client.host if request.client else ""
+            _throttle(ip)
+            body = await self._object(request)
+            password = body.get("password")
+            if not isinstance(password, str) or not password:
+                raise HTTPException(status_code=400, detail="请输入固定密码")
+            if not keyadmin.verify_password(self.cfg.keyadmin.password_hash, password):
+                _FAILS.setdefault(ip, []).append(time.time())
+                await asyncio.sleep(0.4)
+                raise HTTPException(status_code=401, detail="密码不正确")
+            _FAILS.pop(ip, None)
+            token, ttl = keyadmin.issue_unlock(
+                self.cfg.keyadmin.password_hash, self.cfg.keyadmin.unlock_minutes
+            )
+            return JSONResponse({"ok": True, "token": token, "expires_in": ttl})
+
+        @app.get("/gate/api/keys", dependencies=[AUTH])
+        async def keys_list(request: Request) -> dict[str, Any]:
+            _unlock(request)
+            entries = keyadmin.read_keys(_keys_path())
+            filters = keyadmin.read_filters(_keys_path())
+            keys = []
+            for entry in entries:
+                row = entry.public()
+                row["filters"] = filters.get(entry.source or entry.id, {})
+                keys.append(row)
+            return {"ok": True, "keys": keys, "scopes": ["push", "receive"]}
+
+        @app.post("/gate/api/keys", dependencies=[AUTH])
+        async def keys_create(request: Request) -> JSONResponse:
+            _unlock(request)
+            body = await self._object(request)
+            name = body.get("name")
+            passphrase = body.get("passphrase")
+            scopes = body.get("scopes") or ["receive"]
+            if not isinstance(name, str) or not name.strip():
+                raise HTTPException(status_code=400, detail="请输入名称")
+            if not isinstance(scopes, list) or not scopes or not set(scopes) <= {"push", "receive"}:
+                raise HTTPException(status_code=400, detail="用途只能是 push / receive")
+            try:
+                secret, ts = keyadmin.derive_secret(passphrase if isinstance(passphrase, str) else "")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            entry = keyadmin.add_key(
+                _keys_path(), name.strip(), secret, scopes,
+                source=str(body.get("source") or "").strip(),
+            )
+            return JSONResponse({"ok": True, "key": entry.public(), "secret": secret, "generated_at": ts})
+
+        @app.patch("/gate/api/keys/{kid}", dependencies=[AUTH])
+        async def keys_update(kid: str, request: Request) -> dict[str, Any]:
+            _unlock(request)
+            _valid_kid(kid)
+            body = await self._object(request)
+            scopes = body.get("scopes")
+            if scopes is not None and (
+                not isinstance(scopes, list) or not scopes or not set(scopes) <= {"push", "receive"}
+            ):
+                raise HTTPException(status_code=400, detail="用途只能是 push / receive")
+            enabled = body.get("enabled")
+            if enabled is not None and not isinstance(enabled, bool):
+                raise HTTPException(status_code=400, detail="enabled 必须是布尔值")
+            source = body.get("source")
+            entry = keyadmin.update_key(
+                _keys_path(), kid, enabled=enabled, scopes=scopes,
+                source=source if isinstance(source, str) else None,
+            )
+            if entry is None:
+                raise HTTPException(status_code=404, detail="密钥不存在")
+            return {"ok": True, "key": entry.public()}
+
+        @app.patch("/gate/api/keys/{kid}/filters", dependencies=[AUTH])
+        async def keys_filters(kid: str, request: Request) -> dict[str, Any]:
+            """按密钥配置「推不推送某些通知」：写入 keys.filters.json，投递前实时生效。"""
+            _unlock(request)
+            _valid_kid(kid)
+            entry = next((e for e in keyadmin.read_keys(_keys_path()) if e.id == kid), None)
+            if entry is None:
+                raise HTTPException(status_code=404, detail="密钥不存在")
+            body = await self._object(request)
+            flt = keyadmin.normalize_filter(body)
+            data = keyadmin.read_filters(_keys_path())
+            source = entry.source or entry.id
+            if flt:
+                data[source] = flt
+            else:
+                data.pop(source, None)
+            keyadmin.write_filters(_keys_path(), data)
+            return {"ok": True, "source": source, "filters": flt}
+
+        @app.delete("/gate/api/keys/{kid}", dependencies=[AUTH])
+        async def keys_delete(kid: str, request: Request) -> dict[str, Any]:
+            _unlock(request)
+            _valid_kid(kid)
+            if not keyadmin.delete_key(_keys_path(), kid):
+                raise HTTPException(status_code=404, detail="密钥不存在")
+            return {"ok": True, "id": kid}
+
+        # ---------------- QQ 机器人：特殊的双端端点 ----------------
+
+        @app.get("/gate/api/qq", dependencies=[AUTH])
+        async def qq_list(request: Request) -> dict[str, Any]:
+            _unlock(request)
+            filters = keyadmin.read_filters(_keys_path())
+            bots = qqadmin.public_bots(self.cfg)
+            for bot in bots:
+                for target in bot["targets"]:
+                    target["filters"] = filters.get(f"target:{target['id']}", {})
+            return {"ok": True, "bots": bots}
+
+        @app.post("/gate/api/qq/bots", dependencies=[AUTH])
+        async def qq_bot_create(request: Request) -> dict[str, Any]:
+            _unlock(request)
+            body = await self._object(request)
+            try:
+                result = qqadmin.add_bot(self.cfg.config_path, str(body.get("id") or "").strip(), body)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return {"ok": True, **result}
+
+        @app.delete("/gate/api/qq/bots/{bid}", dependencies=[AUTH])
+        async def qq_bot_delete(bid: str, request: Request) -> dict[str, Any]:
+            _unlock(request)
+            try:
+                result = qqadmin.delete_bot(self.cfg.config_path, bid)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return {"ok": True, **result}
+
+        @app.post("/gate/api/qq/bots/{bid}/targets", dependencies=[AUTH])
+        async def qq_target_create(bid: str, request: Request) -> dict[str, Any]:
+            _unlock(request)
+            body = await self._object(request)
+            try:
+                result = qqadmin.add_target(
+                    self.cfg.config_path, bid, str(body.get("id") or "").strip(), body
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return {"ok": True, **result}
+
+        @app.delete("/gate/api/qq/targets/{tid}", dependencies=[AUTH])
+        async def qq_target_delete(tid: str, request: Request) -> dict[str, Any]:
+            _unlock(request)
+            try:
+                result = qqadmin.delete_target(self.cfg.config_path, tid)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return {"ok": True, **result}
+
+        @app.patch("/gate/api/qq/bots/{bid}", dependencies=[AUTH])
+        async def qq_bot_update(bid: str, request: Request) -> dict[str, Any]:
+            _unlock(request)
+            body = await self._object(request)
+            try:
+                result = qqadmin.update_fields(self.cfg.config_path, "bot", bid, body)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return {"ok": True, **result}
+
+        @app.patch("/gate/api/qq/targets/{tid}", dependencies=[AUTH])
+        async def qq_target_update(tid: str, request: Request) -> dict[str, Any]:
+            _unlock(request)
+            body = await self._object(request)
+            try:
+                result = qqadmin.update_fields(self.cfg.config_path, "target", tid, body)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return {"ok": True, **result}
+
+        @app.patch("/gate/api/qq/targets/{tid}/filters", dependencies=[AUTH])
+        async def qq_target_filters(tid: str, request: Request) -> dict[str, Any]:
+            """QQ 目标的投递过滤：键 target:<id>，投递前实时读取。"""
+            _unlock(request)
+            known = {t["id"] for b in qqadmin.public_bots(self.cfg) for t in b["targets"]}
+            if tid not in known:
+                raise HTTPException(status_code=404, detail="QQ 目标不存在")
+            body = await self._object(request)
+            flt = keyadmin.normalize_filter(body)
+            data = keyadmin.read_filters(_keys_path())
+            key = f"target:{tid}"
+            if flt:
+                data[key] = flt
+            else:
+                data.pop(key, None)
+            keyadmin.write_filters(_keys_path(), data)
+            return {"ok": True, "target": tid, "filters": flt}
 
         @app.get("/gate/api/ai/config", dependencies=[AUTH])
         async def ai_config_get() -> dict[str, Any]:

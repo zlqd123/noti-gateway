@@ -73,6 +73,27 @@ class IngestCfg:
 
 
 @dataclass
+class DevicesCfg:
+    """Android 设备收件箱（/v1/*）与在线流。"""
+    enabled: bool = True
+    retention_days: int = 30          # 已 ack 的消息保留天数
+    max_rows_per_device: int = 10000  # 每设备硬上限，超出先删已 ack 的最旧行
+    stream_buffer: int = 256          # 每条 SSE 连接的队列长度，满则要求 resync
+    heartbeat: float = 15.0           # SSE 注释心跳间隔秒
+    replay_max: int = 500            # 单次连接最多回放多少条，超出让客户端走 /v1/inbox
+    max_devices: int = 64            # 注册设备上限
+    categories: dict[str, str] = field(default_factory=dict)  # source -> category 覆盖
+
+
+@dataclass
+class KeyadminCfg:
+    """/gate/keys 密钥管理页：TOTP 之外再加一道固定密码。"""
+    enabled: bool = True
+    password_hash: str = ""     # pbkdf2_sha256$...；用 python -m noti_gateway.keyadmin hash-password 生成
+    unlock_minutes: int = 30    # 解锁令牌有效期
+
+
+@dataclass
 class QQCfg:
     app_id: str = ""
     client_secret: str = ""
@@ -108,6 +129,10 @@ class TargetCfg:
     enabled: bool = True
     # 每分钟覆盖限流
     rate_per_minute: int | None = None
+    # device（Android 收件箱）：device 选择器 = 设备 id / group:<名> / cap:<能力> / "*"
+    device: str = ""
+    min_level: str = "debug"
+    categories: list[str] = field(default_factory=list)
 
     def limit(self, global_limit: int) -> int:
         return self.rate_per_minute if self.rate_per_minute is not None else global_limit
@@ -292,6 +317,8 @@ class Config:
     targets: list[TargetCfg]
     routes: list[RouteCfg]
     ingest: IngestCfg = field(default_factory=IngestCfg)
+    devices: DevicesCfg = field(default_factory=DevicesCfg)
+    keyadmin: KeyadminCfg = field(default_factory=KeyadminCfg)
     chatdownload: ChatdownloadCfg = field(default_factory=ChatdownloadCfg)
     qqws: QqwsCfg = field(default_factory=QqwsCfg)
     agents: AgentsCfg = field(default_factory=AgentsCfg)
@@ -427,6 +454,8 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         targets=targets,
         routes=routes,
         ingest=_dd(raw.get("ingest"), IngestCfg),
+        devices=_dd(raw.get("devices"), DevicesCfg),
+        keyadmin=_dd(raw.get("keyadmin"), KeyadminCfg),
         chatdownload=_dd(raw.get("chatdownload"), ChatdownloadCfg),
         qqws=_dd(raw.get("qqws"), QqwsCfg),
         agents=_dd(raw.get("agents"), AgentsCfg),

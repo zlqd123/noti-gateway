@@ -8,21 +8,25 @@ import itertools
 import json
 import logging
 import os
+import re
 import time
+import uuid
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from pathlib import Path
 
 from . import uploads as upmod
-from .auth import AuthError, check_request, check_websocket
+from .auth import AuthError, check_request, check_request_principal, check_websocket
 from .config import Config, load_config
 from .dailylog import DailyFileHandler
+from .devices import DeviceStore, DeviceStreams
 from .dispatcher import Dispatcher, SubmitError
 from .hub import Hub
 from .ingest import MAX_BODY, build_notification, parse_http, resolve_media_urls
+from .keyadmin import KeyFilters
 from .plugins import PluginCtx, setup_plugins
 from .plugins.gate import setup as setup_gate
 from .store import Store
@@ -31,6 +35,12 @@ from .targets import QQTokenCache, build_targets
 log = logging.getLogger("noti.server")
 
 DB_PATH = os.environ.get("NOTI_DB", "noti-gateway.db")
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
+
+
+def _sse(event: str, seq: int, data: Any) -> str:
+    """一条 SSE 帧；seq 同时作为 id 与客户端补课游标。"""
+    return f"id: {seq}\nevent: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def _truthy(v: str | None) -> bool:
@@ -60,15 +70,19 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     )
     # QQ access_token 缓存：每台机器人一份（build_targets 内建，注册进 reg.token_caches），
     # chatdownload 与所绑定机器人共用同一份
-    reg = build_targets(cfg, client)
     store = Store(DB_PATH, cfg.dispatch)
+    # Android 设备收件箱：与投递队列同库文件、独立连接
+    devices = DeviceStore(DB_PATH, cfg.devices)
+    streams = DeviceStreams(cfg.devices.stream_buffer)
+    reg = build_targets(cfg, client, devices=devices, streams=streams)
     # 分片上传收件：/u/* 的暂存区（默认 NOTI_DB 同级 uploads/，可用 uploads.dir 覆盖）
     upmod.configure(cfg.uploads, base_dir=Path(DB_PATH).resolve().parent)
     hub = Hub(buffer=cfg.ingest.sse_buffer)
     # 插件上下文先于 Dispatcher 创建：通知中间件列表要传给 Dispatcher
     plg = PluginCtx(app=app, cfg=cfg, db_path=DB_PATH, hub=hub, client=client,
                     reg=reg, store=store)
-    disp = Dispatcher(cfg, store, reg, hub=hub, middleware=plg.notification_middleware)
+    disp = Dispatcher(cfg, store, reg, hub=hub, middleware=plg.notification_middleware,
+                      key_filters=KeyFilters(cfg.auth.keys_file))
     plg.disp = disp
     setup_plugins(plg)
 
@@ -79,6 +93,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.state.dispatcher = disp
     app.state.hub = hub
     app.state.plugins = plg
+    app.state.devices = devices
+    app.state.device_streams = streams
     app.state.config_path = cfg.config_path
     setup_gate(plg)
     # 入站长连接注册表：WS 按连接 id 记账，SSE 只计数
@@ -114,6 +130,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         await reg.close_all()
         await client.aclose()
         store.close()
+        devices.close()
         log.info("bye")
 
     # ---------------- 入站：HTTP / curl / webhook ----------------
@@ -128,7 +145,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             # 超限直接拒（不能截断，否则 HMAC 对不上客户端签名的完整体）
             return JSONResponse({"error": "payload too large"}, status_code=413)
         try:
-            source = check_request(req, cfg.auth, raw)
+            source = check_request(req, cfg.auth, raw, "push")
         except AuthError as e:
             return JSONResponse({"error": e.message}, status_code=e.status)
 
@@ -192,7 +209,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if len(raw) > max_body:
             return JSONResponse({"error": "payload too large"}, status_code=413)
         try:
-            check_request(req, cfg.auth, raw)
+            check_request(req, cfg.auth, raw, "push")
             result = await fn(raw)
             return JSONResponse(result)
         except AuthError as e:
@@ -251,7 +268,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if len(raw) > MAX_BODY:
             return JSONResponse({"error": "payload too large"}, status_code=413)
         try:
-            source = check_request(req, cfg.auth, raw)
+            source = check_request(req, cfg.auth, raw, "push")
         except AuthError as e:
             return JSONResponse({"error": e.message}, status_code=e.status)
         if not raw:
@@ -312,7 +329,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.websocket("/ws")
     async def ws_in(ws: WebSocket) -> None:
         try:
-            source = check_websocket(ws, cfg.auth)
+            source = check_websocket(ws, cfg.auth, "push")
         except AuthError as e:
             await ws.close(code=4401, reason=e.message[:120])
             return
@@ -419,7 +436,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/stream")
     async def sse_stream(req: Request):
         try:
-            check_request(req, cfg.auth)
+            check_request(req, cfg.auth, b"", "receive")
         except AuthError as e:
             return JSONResponse({"error": e.message}, status_code=e.status)
 
@@ -456,6 +473,287 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    # ---------------- 设备收件箱 /v1（Android 订阅端） ----------------
+
+    def _auth(req: Request, raw: bytes = b"", scope: str = "receive") -> str:
+        try:
+            return check_request(req, cfg.auth, raw, scope)
+        except AuthError as e:
+            raise HTTPException(e.status, e.message) from None
+
+    def _principal(req: Request, raw: bytes = b"", scope: str | None = None):
+        try:
+            return check_request_principal(req, cfg.auth, raw, scope)
+        except AuthError as e:
+            raise HTTPException(e.status, e.message) from None
+
+    def _device_id(req: Request) -> str:
+        did = (req.headers.get("x-device-id") or "").strip()
+        if not did:
+            raise HTTPException(400, "X-Device-Id header required")
+        return did
+
+    async def _device(req: Request, source: str) -> dict:
+        """设备不存在时按当前密钥归属自动登记：只验证 HMAC，不要求预先注册。"""
+        did = _device_id(req)
+        dev = await devices.get(did)
+        if dev is None:
+            dev = await devices.register({
+                "device_id": did,
+                "name": "",
+                "app_id": "",
+                "group_name": None,
+                "capabilities": None,
+                "filters": None,
+                "owner": source,
+            })
+        if dev.get("revoked_at"):
+            raise HTTPException(410, "device revoked")
+        return dev
+
+    def _int_q(req: Request, name: str, default: int | None) -> int | None:
+        raw = req.query_params.get(name)
+        if raw is None or raw == "":
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            raise HTTPException(400, f"{name} must be an integer") from None
+
+    def _json_body(raw: bytes) -> dict:
+        try:
+            body = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            raise HTTPException(400, "invalid json") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "json object required")
+        return body
+
+    @app.post("/v1/devices/register")
+    async def v1_register(req: Request) -> JSONResponse:
+        raw = await req.body()
+        principal = _principal(req, raw)
+        source = principal.source
+        body = _json_body(raw)
+        did = str(body.get("device_id") or "").strip() or uuid.uuid4().hex[:16]
+        if not _DEVICE_ID_RE.match(did):
+            raise HTTPException(400, "device_id must match [A-Za-z0-9._-]{4,64}")
+        if await devices.get(did) is None and len(await devices.list()) >= cfg.devices.max_devices:
+            raise HTTPException(429, "too many devices")
+        try:
+            dev = await devices.register({
+                "device_id": did,
+                "name": str(body.get("name") or ""),
+                "app_id": str(body.get("app_id") or ""),
+                "group_name": body.get("group") if "group" in body else None,
+                "capabilities": body.get("capabilities"),
+                "filters": body.get("filters"),
+                "owner": source,
+            })
+        except PermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        return JSONResponse({"ok": True, "device": dev, "server_time": time.time(),
+                             "cursor": dev["cursor"],
+                             "key": {"id": principal.id, "source": principal.source,
+                                     "scopes": sorted(principal.scopes)}})
+
+    @app.get("/v1/auth/whoami")
+    async def v1_whoami(req: Request) -> JSONResponse:
+        """任意有效 HMAC 密钥都能问「我是谁、能做什么」，不需要 scope 或设备注册。"""
+        principal = _principal(req)
+        did = (req.headers.get("x-device-id") or "").strip()
+        dev = await devices.get(did) if did else None
+        return JSONResponse({
+            "ok": True,
+            "key": {"id": principal.id, "source": principal.source,
+                    "scopes": sorted(principal.scopes)},
+            "device": dev["device_id"] if dev else None,
+            "server_time": time.time(),
+        })
+
+    @app.get("/v1/devices/me")
+    async def v1_device_me(req: Request) -> JSONResponse:
+        source = _auth(req)
+        dev = await _device(req, source)
+        await devices.touch(dev["device_id"])
+        return JSONResponse({"device": dev, "server_time": time.time(),
+                             "online": streams.online(dev["device_id"])})
+
+    @app.patch("/v1/devices/me")
+    async def v1_device_patch(req: Request) -> JSONResponse:
+        raw = await req.body()
+        source = _auth(req, raw)
+        dev = await _device(req, source)
+        body = _json_body(raw)
+        updated = await devices.update(dev["device_id"], body)
+        return JSONResponse({"ok": True, "device": updated})
+
+    @app.get("/v1/inbox")
+    async def v1_inbox(req: Request) -> JSONResponse:
+        source = _auth(req)
+        dev = await _device(req, source)
+        since = _int_q(req, "since", dev["cursor"]) or 0
+        limit = min(500, max(1, _int_q(req, "limit", 200) or 200))
+        rows = await devices.inbox(dev["device_id"], since, limit)
+        await devices.touch(dev["device_id"])
+        return JSONResponse({
+            "device_id": dev["device_id"],
+            "messages": rows,
+            "next": rows[-1]["id"] if rows else since,
+            "has_more": len(rows) == limit,
+        })
+
+    @app.get("/v1/stream")
+    async def v1_stream(req: Request) -> StreamingResponse:
+        source = _auth(req)
+        dev = await _device(req, source)
+        did = dev["device_id"]
+        since = _int_q(req, "since", None)
+        if since is None:
+            try:
+                since = int(req.headers.get("last-event-id") or dev["cursor"] or 0)
+            except ValueError:
+                since = 0
+        await devices.touch(did)
+        conn = streams.connect(did)
+
+        async def gen():
+            last = int(since)
+            try:
+                yield _sse("hello", 0, {
+                    "device_id": did, "server_time": time.time(),
+                    "cursor": last, "heartbeat": cfg.devices.heartbeat,
+                })
+                backlog = await devices.inbox(did, last, cfg.devices.replay_max + 1)
+                if len(backlog) > cfg.devices.replay_max:
+                    yield _sse("resync", last, {"reason": "backlog", "next": last})
+                    return
+                for row in backlog:
+                    last = int(row["id"])
+                    yield _sse("notification", last, row["message"])
+                while True:
+                    try:
+                        item = await asyncio.wait_for(conn.queue.get(), timeout=cfg.devices.heartbeat)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if item.get("resync"):
+                        yield _sse("resync", last, {"reason": "buffer_overflow", "next": last})
+                        return
+                    if item.get("revoke"):
+                        yield _sse("revoke", last, {"reason": "device revoked"})
+                        return
+                    if int(item.get("id") or 0) <= last:
+                        continue
+                    last = int(item["id"])
+                    yield _sse("notification", last, json.loads(item["payload"]))
+            finally:
+                streams.disconnect(conn)
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/v1/ack")
+    async def v1_ack(req: Request) -> JSONResponse:
+        raw = await req.body()
+        source = _auth(req, raw)
+        dev = await _device(req, source)
+        body = _json_body(raw)
+        try:
+            cursor = int(body.get("cursor") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "cursor must be an integer") from None
+        event_ids = [str(x) for x in (body.get("event_ids") or [])][:500]
+        acked = await devices.ack(dev["device_id"], cursor, event_ids)
+        return JSONResponse({"ok": True, "acked": acked, "cursor": cursor})
+
+    @app.get("/v1/sources")
+    async def v1_sources(req: Request) -> JSONResponse:
+        source = _auth(req)
+        dev = await _device(req, source)
+        return JSONResponse({
+            "sources": await devices.sources(dev["device_id"]),
+            "categories": cfg.devices.categories,
+        })
+
+    @app.post("/v1/actions/{event_id}")
+    async def v1_action(event_id: str, req: Request) -> JSONResponse:
+        raw = await req.body()
+        source = _auth(req, raw)
+        dev = await _device(req, source)
+        did = dev["device_id"]
+        body = _json_body(raw)
+        action_id = str(body.get("action_id") or "")
+        row = await devices.message(did, event_id)
+        if row is None:
+            raise HTTPException(404, "message not found")
+        card = (row["message"].get("card") or {})
+        action = next((a for a in card.get("actions") or [] if a.get("id") == action_id), None)
+        if action is None:
+            raise HTTPException(404, "action not found")
+        kind = str(action.get("kind") or "")
+        record = await devices.create_action(did, event_id, action, body)
+
+        if kind == "open_url":
+            result = {"ok": True, "kind": kind,
+                      "url": action.get("url") or (action.get("payload") or {}).get("url") or ""}
+        elif kind == "ack":
+            await devices.ack(did, 0, [event_id])
+            result = {"ok": True, "kind": kind}
+        elif kind == "reply":
+            text = str(body.get("text") or (action.get("payload") or {}).get("text")
+                       or action.get("label") or "")
+            route = str(body.get("route") or (action.get("payload") or {}).get("route")
+                        or cfg.default_route)
+            reply = Notification(source=source, title=text[:60], body=text,
+                                 route=route, meta={"via": "action", "reply_to": event_id})
+            submitted = await disp.submit(reply)
+            result = {"ok": True, "kind": kind, **submitted}
+        elif kind == "http":
+            url = str(action.get("url") or (action.get("payload") or {}).get("url") or "")
+            if not url.startswith(("http://", "https://")):
+                raise HTTPException(400, "http action requires an http(s) url")
+            resp = await client.post(url, json=body.get("payload") or {})
+            result = {"ok": resp.is_success, "kind": kind, "status": resp.status_code,
+                      "body": resp.text[:500]}
+        elif kind == "qq_callback":
+            result = {"ok": False, "kind": kind,
+                      "error": "qq_callback 需要 QQ 交互链路（见 noti_gateway/plugins/qqws.py）"}
+        else:
+            result = {"ok": False, "error": f"unsupported kind: {kind}"}
+
+        await devices.finish_action(record["id"], "done" if result.get("ok") else "failed", result)
+        return JSONResponse(result, status_code=200 if result.get("ok") else 501)
+
+    @app.post("/v1/compose")
+    async def v1_compose(req: Request) -> JSONResponse:
+        raw = await req.body()
+        source = _auth(req, raw, "push")
+        body = _json_body(raw)
+        route = str(body.pop("route", cfg.default_route))
+        n = build_notification(body, source, route, meta={"via": "v1"})
+        try:
+            n = await resolve_media_urls(n)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        try:
+            result = await disp.submit(n)
+        except SubmitError as e:
+            raise HTTPException(e.status, str(e)) from None
+        return JSONResponse(result, status_code=202)
+
+    @app.post("/v1/devices/revoke")
+    async def v1_revoke(req: Request) -> JSONResponse:
+        raw = await req.body()
+        source = _auth(req, raw)
+        dev = await _device(req, source)
+        revoked = await devices.revoke(dev["device_id"])
+        streams.publish(dev["device_id"], {"revoke": True})
+        return JSONResponse({"ok": revoked})
+
     # ---------------- 观测 ----------------
 
     @app.get("/_health")
@@ -463,6 +761,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         out: dict[str, Any] = {
             "ok": True,
             "targets": {k: await v.health() for k, v in reg.targets.items()},
+            "devices": {"registered": len(await devices.list()), "online": streams.count()},
         }
         # 插件各自贡献健康段（qqws 连接、chatdownload 归档器…）
         for name, fn in plg.health_providers.items():
@@ -475,6 +774,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             "counters": disp.stats(),
             "queue": await store.stats(),
             "targets": reg.info(),
+            "devices": {
+                "registered": len(await devices.list()),
+                "online": streams.count(),
+            },
             "ingest": {
                 "ws_clients": len(app.state.ws_conns),
                 "ws": list(app.state.ws_conns.values()),
@@ -491,7 +794,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             check_request(req, cfg.auth)
         except AuthError as e:
             return JSONResponse({"error": e.message}, status_code=e.status)
-        return JSONResponse({"event_id": event_id, "results": await store.receipts(event_id)})
+        return JSONResponse({
+            "event_id": event_id,
+            "results": await store.receipts(event_id),
+            "devices": await devices.receipts(event_id),
+        })
 
     @app.get("/_failures")
     async def failures(req: Request) -> JSONResponse:

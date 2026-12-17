@@ -36,6 +36,17 @@ class Notification:
     route: str = "default"
     ts: float = field(default_factory=time.time)
     meta: dict[str, Any] = field(default_factory=dict)
+    # --- 设备/App 扩展（全部可选，旧载荷反序列化不受影响）---
+    category: str = ""            # agent / qq / ci / alarm / reminder / system / other
+    tags: list[str] = field(default_factory=list)
+    card: dict[str, Any] | None = None      # cards.py 的 card v1
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    thread: str = ""              # 同一会话/任务的聚合键
+    collapse_key: str = ""        # 离线时只保留最新一条
+    priority: int = 1             # 0=P0 即时 / 1=普通 / 2=静默
+    expires_at: float = 0.0
+    md: str = ""                  # App 渲染用规范 Markdown
+    reply_to: str = ""
 
     def __post_init__(self) -> None:
         if self.level not in LEVELS:

@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from .config import Config, QQCfg, TargetCfg
+from .devices import DeviceStore, DeviceStreams
 from .ingest import MIME_WHITELIST
 from .models import Notification, SendResult, fail, ok
 
@@ -1092,6 +1093,41 @@ class WSTarget:
         return [c.info() for c in self.connections]
 
 
+class DeviceTarget:
+    """把通知写进 Android 设备收件箱并唤醒在线 SSE 流。
+
+    ``send`` 成功只代表「已进入该设备收件箱」；真正的送达由客户端 ack 确认，
+    ``/_receipt`` 会同时列出每台设备的 accepted/acked 时间。设备离线不必重试：
+    消息已落库，重连时按游标补课。
+    """
+
+    def __init__(self, cfg: TargetCfg, devices: DeviceStore, streams: DeviceStreams) -> None:
+        self.cfg = cfg
+        self.id = cfg.id
+        self.devices = devices
+        self.streams = streams
+
+    async def send(self, n: Notification) -> SendResult:
+        device_ids = await self.devices.resolve(self.cfg.device)
+        if not device_ids:
+            return fail(self.id, 0, f"no device matched: {self.cfg.device or '*'}", retryable=False)
+        rows = await self.devices.enqueue(
+            device_ids, n, self.cfg.min_level, self.cfg.categories
+        )
+        for device_id, item in rows:
+            self.streams.publish(device_id, item)
+        if not rows:
+            # 匹配到了设备，但被过滤或重复：这是预期行为，不是投递失败
+            return ok(self.id, f"filtered by {len(device_ids)} device(s)")
+        return ok(self.id, f"accepted by {len(rows)} device(s): {','.join(d for d, _ in rows)}")
+
+    async def health(self) -> bool:
+        return bool(await self.devices.list())
+
+    async def close(self) -> None:
+        return None
+
+
 # --------------------------------------------------------------------------
 # 注册表
 # --------------------------------------------------------------------------
@@ -1121,6 +1157,12 @@ class Registry:
         for tid, t in self.targets.items():
             if isinstance(t, WSTarget):
                 out[tid] = {"type": "ws", "connections": t.info()}
+            elif isinstance(t, DeviceTarget):
+                out[tid] = {
+                    "type": "device",
+                    "selector": t.cfg.device or "*",
+                    "online": t.streams.count(),
+                }
             elif isinstance(t, QQBotTarget):
                 out[tid] = {"type": "qq", "scene": t.scene, "scene_id": t.scene_id}
             else:
@@ -1134,7 +1176,11 @@ class Registry:
 
 
 def build_targets(
-    cfg: Config, client: httpx.AsyncClient, tokens: QQTokenCache | None = None
+    cfg: Config,
+    client: httpx.AsyncClient,
+    tokens: QQTokenCache | None = None,
+    devices: DeviceStore | None = None,
+    streams: DeviceStreams | None = None,
 ) -> Registry:
     reg = Registry()
     # tokens 可外部传入以共享同一份 access_token 缓存（如 chatdownload 复用同一机器人）；
@@ -1161,6 +1207,10 @@ def build_targets(
             if not tc.url:
                 raise SystemExit(f"ws target {tc.id} 缺少 url")
             reg.targets[tc.id] = WSTarget(tc)
+        elif tc.type == "device":
+            if devices is None or streams is None:
+                raise SystemExit(f"device target {tc.id} 需要设备存储（服务端未初始化 devices）")
+            reg.targets[tc.id] = DeviceTarget(tc, devices, streams)
         else:
             raise SystemExit(f"未知 target 类型: {tc.type}")
     return reg

@@ -25,6 +25,38 @@ ROUTE_KEYS = ("route", "channel", "topic")
 SOURCE_KEYS = ("source", "service", "app", "from", "sender")
 MEDIA_KEYS = ("image", "file", "video", "audio")
 MSG_KEYS = ("markdown", "keyboard", "ark", "raw_qq")
+# 设备/App 扩展字段：从 body 或 query 读入 Notification 的新字段
+EXT_KEYS = ("category", "tags", "priority", "thread", "collapse_key", "reply_to", "md",
+            "card", "actions", "expires_at")
+
+
+def _norm_priority(v: Any) -> int:
+    try:
+        p = int(v)
+    except (TypeError, ValueError):
+        return 1
+    return p if p in (0, 1, 2) else 1
+
+
+def _norm_ext(d: dict[str, Any]) -> dict[str, Any]:
+    """卡片/分类等扩展字段的容错归一化；非法类型静默丢弃。"""
+    tags = d.get("tags")
+    try:
+        expires = float(d.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        expires = 0.0
+    return {
+        "category": str(d.get("category") or "")[:32],
+        "tags": [str(t)[:64] for t in tags][:20] if isinstance(tags, list) else [],
+        "priority": _norm_priority(d.get("priority")),
+        "thread": str(d.get("thread") or "")[:128],
+        "collapse_key": str(d.get("collapse_key") or "")[:128],
+        "reply_to": str(d.get("reply_to") or "")[:128],
+        "md": str(d.get("md") or "")[:32000],
+        "card": d.get("card") if isinstance(d.get("card"), dict) else None,
+        "actions": d.get("actions") if isinstance(d.get("actions"), list) else [],
+        "expires_at": expires,
+    }
 
 IMAGE_MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp"}
 VIDEO_MIMES = {"video/mp4", "video/quicktime"}
@@ -246,6 +278,7 @@ def build_notification(
         consumed = (
             set(TITLE_KEYS) | set(BODY_KEYS) | set(LEVEL_KEYS)
             | set(ROUTE_KEYS) | set(SOURCE_KEYS) | set(MEDIA_KEYS) | set(MSG_KEYS)
+            | set(EXT_KEYS)
         )
         fields = {k: v for k, v in d.items() if k not in consumed and not isinstance(v, (dict, list))}
         for k, v in d.items():
@@ -266,6 +299,7 @@ def build_notification(
             "ark": _norm_ark(d["ark"]) if d.get("ark") is not None else None,
             "raw_qq": _norm_raw_qq(d["raw_qq"]) if d.get("raw_qq") is not None else None,
         }
+        data.update(_norm_ext(d))
     else:
         data = {"title": str(payload), "body": "", "fields": {}, "image": None, "file": None}
 
@@ -281,8 +315,12 @@ def build_notification(
         data["body"] = query["body"]
     if query.get("source"):
         source = query["source"]
+    ext = _norm_ext(query)
+    for k in EXT_KEYS:
+        if k in query:
+            data[k] = ext[k]
     for k, v in query.items():
-        if k not in ("level", "route", "title", "body", "source"):
+        if k not in ("level", "route", "title", "body", "source", *EXT_KEYS):
             data["fields"][k] = v
 
     if not data.get("title") and data.get("body"):
@@ -303,6 +341,16 @@ def build_notification(
         ark=data.get("ark"),
         raw_qq=data.get("raw_qq"),
         route=data.get("route") or route,
+        category=data.get("category") or "",
+        tags=data.get("tags") or [],
+        priority=_norm_priority(data.get("priority")),
+        thread=data.get("thread") or "",
+        collapse_key=data.get("collapse_key") or "",
+        reply_to=data.get("reply_to") or "",
+        md=data.get("md") or "",
+        card=data.get("card"),
+        actions=data.get("actions") or [],
+        expires_at=float(data.get("expires_at") or 0),
         meta=meta,
     )
 

@@ -1151,7 +1151,7 @@ class RemindersPlugin:
         if len(raw) > 64 * 1024:
             return JSONResponse({"error": "payload too large"}, status_code=413)
         try:
-            source = check_request(req, self.auth, raw)
+            source = check_request(req, self.auth, raw, "push")
         except AuthError as e:
             return JSONResponse({"error": e.message}, status_code=e.status)
         try:

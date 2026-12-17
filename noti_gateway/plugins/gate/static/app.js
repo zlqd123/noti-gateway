@@ -5,7 +5,7 @@
   const API = "/gate/api";
   const SESSION_STORAGE_KEY = "noti_gate_session_v1";
   const route = location.pathname.replace(/\/+$/, "");
-  const page = route.endsWith("/reminders") ? "reminders" : route.endsWith("/ai") ? "ai" : "overview";
+  const page = route.endsWith("/reminders") ? "reminders" : route.endsWith("/ai") ? "ai" : route.endsWith("/keys") ? "keys" : "overview";
   let authenticated = false;
   let sessionToken = "";
   let sessionDeadline = 0;
@@ -149,7 +149,7 @@
     const ownEpoch = epoch;
     const headers = { Accept: "application/json" };
     if (sessionToken) headers["X-Webchat-Token"] = sessionToken;
-    const opts = { ...options, credentials: protect ? "omit" : "same-origin", cache: "no-store", headers };
+    const opts = { ...options, credentials: protect ? "omit" : "same-origin", cache: "no-store", headers: { ...headers, ...(options.headers || {}) } };
     if (Object.prototype.hasOwnProperty.call(options, "body")) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
@@ -245,6 +245,7 @@
     document.querySelectorAll("[data-view]").forEach((section) => { section.hidden = section.dataset.view !== page; });
     if (page === "reminders") await Promise.all([loadReminders(), loadReminderAvailability()]);
     else if (page === "ai") await loadAI();
+    else if (page === "keys") await enterKeys();
     else await loadOverview();
   }
   async function checkSession() {
@@ -1622,12 +1623,455 @@
       } finally { if (ownEpoch === epoch) { configSaving = false; updateAIControls(); } }
     });
   }
+  // ---------------- HMAC 密钥管理 ----------------
+  const KEYS_TOKEN_STORAGE = "noti_keys_token_v1";
+  let keysToken = "";
+  let keysBusy = false;
+  let keysEntries = [];
+
+  function keysRestore() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(KEYS_TOKEN_STORAGE) || "null");
+      if (saved && typeof saved.token === "string" && Number(saved.expiresAt) > Date.now()) keysToken = saved.token;
+    } catch { keysToken = ""; }
+  }
+  function keysRemember(token, expiresIn) {
+    keysToken = token;
+    try { sessionStorage.setItem(KEYS_TOKEN_STORAGE, JSON.stringify({ token, expiresAt: Date.now() + Number(expiresIn) * 1000 })); } catch { /* Storage may be disabled. */ }
+  }
+  const keysHeaders = () => (keysToken ? { "X-Keys-Token": keysToken } : {});
+  const keysScopeLabel = (scopes) => (scopes || []).map((s) => (s === "push" ? "推送" : s === "receive" ? "接收" : s)).join(" + ");
+  function showKeysLocked() { $("#keysLocked").hidden = false; $("#keysPanel").hidden = true; }
+  function showKeysPanel() { $("#keysLocked").hidden = true; $("#keysPanel").hidden = false; }
+
+  async function enterKeys() {
+    keysRestore();
+    $("#keysUnlockForm").addEventListener("submit", keysUnlock);
+    $("#keysCreateForm").addEventListener("submit", keysCreate);
+    $("#keysFilterSave").addEventListener("click", saveKeysFilter);
+    $("#keysFilterCancel").addEventListener("click", () => $("#keysFilterDialog").close());
+    $("#qqEditSave").addEventListener("click", saveQqEdit);
+    $("#qqEditCancel").addEventListener("click", () => $("#qqEditDialog").close());
+    $("#keysReload").addEventListener("click", () => keysLoad());
+    if (keysToken) await keysLoad();
+    else showKeysLocked();
+  }
+
+  async function keysLoad() {
+    try {
+      const data = await request("/keys", { headers: keysHeaders() });
+      keysEntries = data.keys || [];
+      renderKeys();
+      showKeysPanel();
+      await loadQq();
+    } catch (error) {
+      if (error.status === 401) {
+        keysToken = "";
+        showKeysLocked();
+        feedback("#keysUnlockStatus", "已过期，请重新输入固定密码。", "error");
+        return;
+      }
+      if (error.status === 503) { $("#keysNotConfigured").hidden = false; showKeysLocked(); return; }
+      feedback("#keysListStatus", safeMessage(error), "error");
+    }
+  }
+
+  function renderKeys() {
+    const box = $("#keysList");
+    box.replaceChildren();
+    if (!keysEntries.length) { empty(box, "还没有密钥", "生成第一条密钥后会立即生效。"); return; }
+    const wrap = textNode("div", "", "keys-columns");
+    for (const col of [
+      { scope: "push", title: "推送 push", hint: "发送 / 入站" },
+      { scope: "receive", title: "接收 receive", hint: "设备订阅 / 收件箱" },
+    ]) {
+      const column = textNode("section", "", "keys-column");
+      column.dataset.scope = col.scope;
+      const head = textNode("div", "", "keys-column-head");
+      head.appendChild(textNode("strong", col.title));
+      head.appendChild(textNode("span", col.hint, "small muted"));
+      column.appendChild(head);
+      const entries = keysEntries.filter((e) => (e.scopes || []).includes(col.scope));
+      if (!entries.length) column.appendChild(textNode("p", "暂无密钥（可把卡片拖到这里）", "small muted keys-empty"));
+      for (const entry of entries) column.appendChild(keyCard(entry, col.scope));
+      column.addEventListener("dragover", (event) => { event.preventDefault(); column.classList.add("drop-hint"); });
+      column.addEventListener("dragleave", (event) => { if (!column.contains(event.relatedTarget)) column.classList.remove("drop-hint"); });
+      column.addEventListener("drop", (event) => {
+        event.preventDefault();
+        column.classList.remove("drop-hint");
+        const id = event.dataTransfer.getData("text/plain");
+        const entry = keysEntries.find((e) => e.id === id);
+        if (entry) keysMove(entry, col.scope);
+      });
+      wrap.appendChild(column);
+    }
+    box.appendChild(wrap);
+  }
+
+  function keyCard(entry, columnScope) {
+    const card = textNode("div", "", "key-card");
+    card.draggable = true;
+    card.addEventListener("dragstart", (event) => {
+      event.dataTransfer.setData("text/plain", entry.id);
+      event.dataTransfer.effectAllowed = "move";
+    });
+    const head = textNode("div", "", "key-card-head");
+    head.appendChild(textNode("strong", entry.name || entry.id));
+    head.appendChild(textNode("span", (entry.scopes || []).length > 1 ? "双用途" : keysScopeLabel(entry.scopes), "scope-badge"));
+    card.appendChild(head);
+    card.appendChild(textNode("div", `${entry.id} · 来源 ${entry.source} · ${entry.secret_hint}${entry.created ? " · " + entry.created : ""}`, "small muted"));
+    const f = entry.filters || {};
+    if (Object.keys(f).length) {
+      const bits = [];
+      if (f.min_level) bits.push("级别 ≥ " + f.min_level);
+      if ((f.categories || []).length) bits.push("分类 " + f.categories.join("/"));
+      if ((f.muted_sources || []).length) bits.push("屏蔽 " + f.muted_sources.join("/"));
+      if (f.enabled === false) bits.push("已关闭");
+      card.appendChild(textNode("div", "过滤：" + bits.join(" · "), "small muted"));
+    }
+    if (!entry.enabled) card.appendChild(textNode("div", "已停用", "small error"));
+    const actions = textNode("div", "", "key-actions");
+    const other = columnScope === "push" ? "receive" : "push";
+    const move = textNode("button", columnScope === "push" ? "移到接收 →" : "← 移到推送", "compact");
+    move.type = "button";
+    move.addEventListener("click", () => keysMove(entry, other));
+    actions.appendChild(move);
+    if ((entry.scopes || []).length === 1) {
+      const dual = textNode("button", "设为双用途", "compact");
+      dual.type = "button";
+      dual.addEventListener("click", () => keysMutate(entry.id, { scopes: ["push", "receive"] }));
+      actions.appendChild(dual);
+    }
+    const toggle = textNode("button", entry.enabled ? "停用" : "启用", "compact");
+    toggle.type = "button";
+    toggle.addEventListener("click", () => keysMutate(entry.id, { enabled: !entry.enabled }));
+    const filter = textNode("button", "过滤", "compact");
+    filter.type = "button";
+    filter.addEventListener("click", () => openKeysFilter(entry));
+    actions.appendChild(filter);
+    actions.appendChild(toggle);
+    const del = textNode("button", "删除", "compact danger");
+    del.type = "button";
+    del.addEventListener("click", async () => {
+      if (await confirmAction("删除密钥", `确定删除 ${entry.id}？使用它的客户端会立即失效。`, "删除")) keysMutate(entry.id, null);
+    });
+    actions.appendChild(del);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function keysMove(entry, targetScope) {
+    const scopes = entry.scopes || [];
+    if (scopes.length === 1 && scopes[0] === targetScope) return;
+    keysMutate(entry.id, { scopes: [targetScope] });
+  }
+
+  let keysFilterEntry = null;
+  let keysFilterPath = "";
+
+  function openKeysFilter(entry, path) {
+    keysFilterEntry = entry;
+    keysFilterPath = path || `/keys/${encodeURIComponent(entry.id)}/filters`;
+    const f = entry.filters || {};
+    $("#keysFilterTarget").textContent = `${entry.name || entry.id} · ${entry.source || entry.id}`;
+    $("#keysFilterLevel").value = f.min_level || "debug";
+    fillChecks($("#keysFilterCategories"), knownCategories(f.categories || []), f.categories || []);
+    fillChecks($("#keysFilterMuted"), knownSources(f.muted_sources || []), f.muted_sources || []);
+    $("#keysFilterEnabled").checked = f.enabled !== false;
+    feedback("#keysFilterStatus", "");
+    $("#keysFilterDialog").showModal();
+  }
+
+  async function saveKeysFilter() {
+    if (!keysFilterEntry) return;
+    const body = {
+      min_level: $("#keysFilterLevel").value,
+      categories: checkedValues($("#keysFilterCategories")),
+      muted_sources: checkedValues($("#keysFilterMuted")),
+      enabled: $("#keysFilterEnabled").checked,
+    };
+    try {
+      await request(keysFilterPath, { method: "PATCH", headers: keysHeaders(), body });
+      $("#keysFilterDialog").close();
+      await keysLoad();
+      feedback("#keysListStatus", "过滤配置已保存，立即生效。", "success");
+    } catch (error) {
+      feedback("#keysFilterStatus", safeMessage(error), "error");
+    }
+  }
+
+  function fillChecks(box, values, checked) {
+    box.replaceChildren();
+    for (const value of values) {
+      const label = textNode("label", "", "check-item");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = value;
+      cb.checked = checked.includes(value);
+      label.appendChild(cb);
+      label.appendChild(textNode("span", value));
+      box.appendChild(label);
+    }
+  }
+
+  function checkedValues(box) {
+    return [...box.querySelectorAll("input:checked")].map((input) => input.value);
+  }
+
+  function knownCategories(extra) {
+    const list = new Set([
+      "agent/*", "agent/dsh", "agent/zcode", "agent/opencode", "agent/workbuddy",
+      "qq", "ci", "alarm", "reminder", "system", "other",
+    ]);
+    (extra || []).forEach((v) => list.add(v));
+    return [...list];
+  }
+
+  function knownSources(extra) {
+    const list = new Set(["dsh", "zcode", "opencode", "workbuddy", "watch", "watchdog", "remind", "ci"]);
+    for (const entry of keysEntries) list.add(entry.source);
+    for (const bot of qqBots) {
+      list.add(bot.id);
+      for (const target of bot.targets || []) list.add(target.id);
+    }
+    (extra || []).forEach((v) => list.add(v));
+    list.delete("");
+    return [...list].sort();
+  }
+
+  async function keysMutate(id, patch) {
+    if (keysBusy) return;
+    keysBusy = true;
+    try {
+      if (patch === null) await request(`/keys/${encodeURIComponent(id)}`, { method: "DELETE", headers: keysHeaders() });
+      else await request(`/keys/${encodeURIComponent(id)}`, { method: "PATCH", headers: keysHeaders(), body: patch });
+      await keysLoad();
+      feedback("#keysListStatus", "已保存，立即生效。", "success");
+    } catch (error) {
+      feedback("#keysListStatus", safeMessage(error), "error");
+    } finally { keysBusy = false; }
+  }
+
+  async function keysUnlock(event) {
+    event.preventDefault();
+    const password = $("#keysPassword").value;
+    if (!password) return;
+    $("#keysUnlockSubmit").disabled = true;
+    try {
+      const data = await request("/keys/unlock", { method: "POST", body: { password } });
+      keysRemember(data.token, data.expires_in);
+      $("#keysPassword").value = "";
+      feedback("#keysUnlockStatus", "");
+      await keysLoad();
+    } catch (error) {
+      feedback("#keysUnlockStatus", safeMessage(error), "error");
+    } finally { $("#keysUnlockSubmit").disabled = false; }
+  }
+
+  async function keysCreate(event) {
+    event.preventDefault();
+    const name = $("#keysName").value.trim();
+    const passphrase = $("#keysPassphrase").value;
+    const scopes = $("#keysScope").value.split(",").filter(Boolean);
+    if (!name) { feedback("#keysCreateStatus", "请输入名称", "error"); $("#keysName").focus(); return; }
+    if (passphrase.length < 6 || !/^[A-Za-z0-9]+$/.test(passphrase)) {
+      feedback("#keysCreateStatus", "口令至少 6 位，且只允许字母和数字", "error");
+      $("#keysPassphrase").focus();
+      return;
+    }
+    $("#keysCreateSubmit").disabled = true;
+    try {
+      const data = await request("/keys", { method: "POST", headers: keysHeaders(), body: { name, scopes, passphrase } });
+      $("#keysPassphrase").value = "";
+      $("#keysName").value = "";
+      const box = $("#keysNewSecret");
+      box.hidden = false;
+      box.textContent = `新密钥 ${data.key.id}（只显示一次）：${data.secret}`;
+      feedback("#keysCreateStatus", "已写入并立即生效。", "success");
+      await keysLoad();
+    } catch (error) {
+      feedback("#keysCreateStatus", safeMessage(error), "error");
+    } finally { $("#keysCreateSubmit").disabled = false; }
+  }
+
+  // ---------------- QQ 机器人（双端） ----------------
+  let qqBots = [];
+  let qqEditContext = null;
+
+  async function loadQq() {
+    try {
+      const data = await request("/qq", { headers: keysHeaders() });
+      qqBots = data.bots || [];
+      renderQq();
+    } catch (error) {
+      feedback("#qqStatus", safeMessage(error), "error");
+    }
+  }
+
+  function filterSummary(f) {
+    const bits = [];
+    if (f.min_level) bits.push("级别 ≥ " + f.min_level);
+    if ((f.categories || []).length) bits.push("分类 " + f.categories.join("/"));
+    if ((f.muted_sources || []).length) bits.push("屏蔽 " + f.muted_sources.join("/"));
+    if (f.enabled === false) bits.push("已关闭");
+    return bits.join(" · ");
+  }
+
+  function renderQq() {
+    const box = $("#qqBots");
+    box.replaceChildren();
+    const addBot = textNode("button", "新建机器人", "compact primary");
+    addBot.type = "button";
+    addBot.addEventListener("click", () => openQqEdit("new-bot", { id: "", remark: "" }, null));
+    if (!qqBots.length) {
+      empty(box, "还没有 QQ 机器人", "点下方「新建机器人」写入 config.yaml。");
+      box.appendChild(addBot);
+      return;
+    }
+    for (const bot of qqBots) {
+      const card = textNode("div", "", "key-card");
+      const head = textNode("div", "", "key-card-head");
+      head.appendChild(textNode("strong", bot.remark || bot.id));
+      head.appendChild(textNode("span", "双端", "scope-badge"));
+      card.appendChild(head);
+      card.appendChild(textNode("div", `${bot.id} · app_id ${bot.app_id || "未配置"} · ${bot.has_secret ? "secret 已配置" : "无 secret"} · ${bot.api_base}`, "small muted"));
+      for (const target of bot.targets) {
+        const row = textNode("div", "", "qq-target");
+        row.appendChild(textNode("div", `${target.remark || target.id} · ${target.id} · msg_type ${target.msg_type}${target.enabled ? "" : " · 已停用"}`, "small"));
+        row.appendChild(textNode("div", `openid ${target.user_openid || target.group_openid || target.channel_id || "未配置"} · 限速 ${target.rate_per_minute ?? "默认"} 条/分`, "small muted"));
+        if (Object.keys(target.filters || {}).length) row.appendChild(textNode("div", "过滤：" + filterSummary(target.filters), "small muted"));
+        const actions = textNode("div", "", "key-actions");
+        const edit = textNode("button", "编辑", "compact");
+        edit.type = "button";
+        edit.addEventListener("click", () => openQqEdit("target", bot, target));
+        actions.appendChild(edit);
+        const filter = textNode("button", "过滤", "compact");
+        filter.type = "button";
+        filter.addEventListener("click", () => openKeysFilter(
+          { id: target.id, name: target.remark || target.id, source: "target:" + target.id, filters: target.filters || {} },
+          `/qq/targets/${encodeURIComponent(target.id)}/filters`,
+        ));
+        actions.appendChild(filter);
+        const del = textNode("button", "删除", "compact danger");
+        del.type = "button";
+        del.addEventListener("click", async () => {
+          if (await confirmAction("删除目标", `确定从 config.yaml 删除 ${target.id}？`, "删除")) {
+            qqDelete(`/qq/targets/${encodeURIComponent(target.id)}`);
+          }
+        });
+        actions.appendChild(del);
+        row.appendChild(actions);
+        card.appendChild(row);
+      }
+      const botActions = textNode("div", "", "key-actions");
+      const editBot = textNode("button", "编辑机器人配置", "compact");
+      editBot.type = "button";
+      editBot.addEventListener("click", () => openQqEdit("bot", bot, null));
+      botActions.appendChild(editBot);
+      const addTarget = textNode("button", "新建目标", "compact");
+      addTarget.type = "button";
+      addTarget.addEventListener("click", () => openQqEdit("new-target", bot, { id: "", remark: "" }));
+      botActions.appendChild(addTarget);
+      const delBot = textNode("button", "删除机器人", "compact danger");
+      delBot.type = "button";
+      delBot.addEventListener("click", async () => {
+        if (await confirmAction("删除机器人", `确定从 config.yaml 删除 ${bot.id}？其目标一并删除。`, "删除")) {
+          qqDelete(`/qq/bots/${encodeURIComponent(bot.id)}`);
+        }
+      });
+      botActions.appendChild(delBot);
+      card.appendChild(botActions);
+      box.appendChild(card);
+    }
+    box.appendChild(addBot);
+  }
+
+  async function qqDelete(path) {
+    try {
+      await request(path, { method: "DELETE", headers: keysHeaders() });
+      feedback("#qqStatus", "已删除，重启网关后生效。", "success");
+      await loadQq();
+    } catch (error) {
+      feedback("#qqStatus", safeMessage(error), "error");
+    }
+  }
+
+  function openQqEdit(kind, bot, target) {
+    qqEditContext = { kind, bot, target };
+    const isBot = kind === "bot" || kind === "new-bot";
+    const isNew = kind === "new-bot" || kind === "new-target";
+    $("#qqEditTitle").textContent = isNew ? (isBot ? "新建机器人" : "新建目标") : (isBot ? "编辑机器人" : "编辑目标");
+    $("#qqEditTarget").textContent = isNew
+      ? "写入 config.yaml 后需重启网关"
+      : (isBot ? bot.id : `${bot.id} / ${target.id}`);
+    const box = $("#qqEditFields");
+    box.replaceChildren();
+    const add = (key, label, value, type = "text") => {
+      const wrap = textNode("div", "", "field");
+      const lab = textNode("label", label);
+      lab.htmlFor = "qqf-" + key;
+      const input = document.createElement("input");
+      input.id = "qqf-" + key;
+      input.type = type;
+      if (value !== undefined && value !== null) input.value = String(value);
+      wrap.appendChild(lab);
+      wrap.appendChild(input);
+      box.appendChild(wrap);
+    };
+    if (isBot) {
+      if (isNew) add("id", "机器人 id", "");
+      add("remark", "备注", bot.remark);
+      add("app_id", isNew ? "App ID" : "App ID（留空保留）", "");
+      add("client_secret", isNew ? "Client Secret" : "Client Secret（留空保留）", "", "password");
+      add("api_base", "API Base", bot.api_base || "https://api.bot.qq.com");
+    } else {
+      if (isNew) add("id", "目标 id（如 qq:phone）", "");
+      add("remark", "备注", target.remark);
+      add("user_openid", "用户 openid（单聊）", "");
+      add("group_openid", "群 openid", "");
+      add("msg_type", "消息类型", target.msg_type ?? 0, "number");
+      add("rate_per_minute", "每分钟上限", target.rate_per_minute, "number");
+    }
+    feedback("#qqEditStatus", "");
+    $("#qqEditDialog").showModal();
+  }
+
+  async function saveQqEdit() {
+    const ctx = qqEditContext;
+    if (!ctx) return;
+    const body = {};
+    $("#qqEditFields").querySelectorAll("input").forEach((input) => {
+      if (input.value === "") return;
+      const key = input.id.replace("qqf-", "");
+      body[key] = input.type === "number" ? Number(input.value) : input.value;
+    });
+    let path;
+    let method = "PATCH";
+    if (ctx.kind === "new-bot") { path = "/qq/bots"; method = "POST"; }
+    else if (ctx.kind === "new-target") { path = `/qq/bots/${encodeURIComponent(ctx.bot.id)}/targets`; method = "POST"; }
+    else if (ctx.kind === "bot") path = `/qq/bots/${encodeURIComponent(ctx.bot.id)}`;
+    else path = `/qq/targets/${encodeURIComponent(ctx.target.id)}`;
+    if (method === "POST" && !body.id) { feedback("#qqEditStatus", "请填写 id", "error"); return; }
+    if (ctx.kind === "new-bot" && (!body.app_id || !body.client_secret)) {
+      feedback("#qqEditStatus", "新建机器人需要 App ID 与 Client Secret", "error");
+      return;
+    }
+    try {
+      const data = await request(path, { method, headers: keysHeaders(), body });
+      $("#qqEditDialog").close();
+      feedback("#qqStatus", data.restart_required ? "已写入 config.yaml，重启网关后生效。" : "已保存。", "success");
+      await loadQq();
+    } catch (error) {
+      feedback("#qqEditStatus", safeMessage(error), "error");
+    }
+  }
+
   document.body.classList.add("page-" + page);
   $("#aiSettingsSession").append($("#aiSessionSettings"));
   $("#aiSessionSettings").hidden = false;
   setSidebar(false);
   document.querySelectorAll(".gate-nav [data-page]").forEach((link) => { if (link.dataset.page === page) link.setAttribute("aria-current", "page"); });
-  document.title = `${{ overview: "总览", reminders: "提醒管理", ai: "AI 工作区" }[page]} · NotiGateway`;
+  document.title = `${{ overview: "总览", reminders: "提醒管理", ai: "AI 工作区", keys: "密钥管理" }[page]} · NotiGateway`;
   window.addEventListener("pagehide", () => {
     epoch += 1;
     authenticated = false;
