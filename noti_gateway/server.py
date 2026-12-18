@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import uploads as upmod
 from .auth import AuthError, check_request, check_request_principal, check_websocket
+from .cards import category_catalog
 from .config import Config, load_config
 from .dailylog import DailyFileHandler
 from .devices import DeviceStore, DeviceStreams
@@ -677,6 +678,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return JSONResponse({
             "sources": await devices.sources(dev["device_id"]),
             "categories": cfg.devices.categories,
+            # 分类目录由网关定义，App 连接后据此渲染
+            "catalog": category_catalog(cfg.devices.categories),
         })
 
     @app.post("/v1/actions/{event_id}")

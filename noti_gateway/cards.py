@@ -40,6 +40,37 @@ DEFAULT_CATEGORY_MAP: dict[str, str] = {
     "git": "ci",
 }
 
+# 分类目录：分类的定义、展示名与顺序都由网关卡拥有，App 连接后拉取，
+# 不再各自维护一份硬编码映射。
+CATEGORIES: list[dict[str, Any]] = [
+    {"id": "agent", "label": "Agent", "order": 10},
+    {"id": "qq", "label": "QQ", "order": 20},
+    {"id": "ci", "label": "CI", "order": 30},
+    {"id": "alarm", "label": "告警", "order": 40},
+    {"id": "reminder", "label": "提醒", "order": 50},
+    {"id": "system", "label": "系统", "order": 60},
+    {"id": "other", "label": "其他", "order": 999},
+]
+
+
+def category_catalog(mapping: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """完整分类目录：基类 + agent 子类（按来源展开），按 order 排序。
+
+    子类的 id 与 [derive_category] 产生的值一致（``agent/dsh``），
+    App 直接用 id 过滤、用 label 展示。
+    """
+    table = {**DEFAULT_CATEGORY_MAP, **(mapping or {})}
+    items = [dict(item) for item in CATEGORIES]
+    subs = sorted({src for src, cat in table.items() if cat == "agent"})
+    for index, src in enumerate(subs):
+        items.append({
+            "id": f"agent/{clean_category(src)}",
+            "label": f"Agent · {src}",
+            "order": 10 + index,
+            "parent": "agent",
+        })
+    return sorted(items, key=lambda item: (int(item["order"]), str(item["id"])))
+
 
 def _text(value: Any, limit: int) -> str:
     if value is None:

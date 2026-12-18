@@ -248,6 +248,31 @@ chatdownload 订阅框架的事件结算钩子（`ctx.event_settled`，同一份
 
 **硬限制（QQ 开放平台无对应 API）**：没有历史消息补抓——离线/重启期间消息永久丢失；没有合并转发展开（`get_forward_msg` 等价物不存在）。
 
+## 每日新闻（dailynews 插件）
+
+按 cron 抓取固定 RSS/Atom 源，去重后推送 QQ。默认**不调用模型**，只做抓取与去重。
+
+- **调度**：`schedule` 为 5 段 cron，固定按东八区解释（与提醒一致），由框架 `Scheduler` 触发；非法表达式在启动时即报错且不注册任务。
+- **来源**：`sources` 为 RSS/Atom URL 清单，仅接受 `http(s)`；单个源上限 2MB，超时/解析失败只跳过该源，不影响其他源。
+- **去重**：按链接优先（其次 guid、标题）识别，状态写入 `data_dir/seen.json`（原子替换，保留 30 天）；**投递成功后**才标记，发送失败下一轮自动重试。
+- **新鲜度与数量**：丢弃超过 `max_age_hours` 的条目（没有发布时间的不丢），按发布时间倒序取 `max_items` 条。
+- **推送**：构造 `Notification(source=dailynews.source)` 交给 `Dispatcher.submit`，由 `routes` 决定发到哪些 QQ 目标；没配对应路由时会投递失败并在日志里说明。
+- **可选摘要**：`summary: true` 时复用网关已配置的 AI 客户端生成 3–5 句中文摘要；未配置模型或调用失败时自动回退为标题列表。
+- **观测**：`/_health` 与 `/_stats` 的 `dailynews` 段（`last_run` / `last_count` / `last_error` / `sent` / `tracked`）。
+
+```yaml
+plugins: ["qqws", "chatdownload", "reminders", "agents", "dailynews"]
+dailynews:
+  enabled: true
+  schedule: "0 8 * * *"       # 每天 08:00（东八区）
+  sources: ["https://example.com/feed.xml"]
+  source: news               # routes 里给 news 配目标
+  max_items: 8
+  max_age_hours: 48
+  summary: false             # true 才会调用模型
+  data_dir: "dailynews"
+```
+
 ## 插件机制
 
 功能按插件组织在 `noti_gateway/plugins/`（一个功能一个模块，`_` 开头为内部助手），

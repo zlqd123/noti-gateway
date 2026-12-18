@@ -151,6 +151,20 @@ chatdownload:
   download_concurrency: 2    # 图片/文件并发下载数
   skip_handled: true         # 只归档没被其他插件接管/响应的内容（指令/会话/AI 触发等跳过）
 
+# 每日新闻插件（dailynews）：每天定时抓取固定 RSS/Atom 源，去重后推送到 QQ
+# 需在 plugins 清单加 "dailynews"；Notification.source 默认 news，记得配 routes 目标
+dailynews:
+  enabled: false
+  schedule: "0 8 * * *"       # 5 段 cron，固定按东八区解释（每天 08:00）
+  sources: []                # RSS/Atom URL 清单，例如 ["https://example.com/feed.xml"]
+  source: news               # Notification.source，对应 routes[].source
+  title: "每日新闻"
+  max_items: 8               # 单次最多推送条数
+  max_age_hours: 48          # 丢弃过旧条目；无发布时间的不丢
+  summary: false             # true = 调用已配置的 AI 模型生成摘要；默认纯 RSS，不调模型
+  data_dir: "dailynews"      # 去重状态 seen.json 目录（相对运行目录）
+  request_timeout: 20
+
 # 定时提醒插件（reminders）：一次性/每天/每周(多天)/工作日/周末/每月/每年/间隔/cron
 # 双入口：HTTP POST /schedule + QQ 发指令「#提醒 <时间> <内容>」（详见 README 对应章节）
 reminders:

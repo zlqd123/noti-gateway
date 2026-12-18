@@ -196,6 +196,21 @@ class ChatdownloadCfg:
 
 
 @dataclass
+class DailynewsCfg:
+    # 每日新闻插件（dailynews）：按 cron 抓取固定 RSS/Atom 源，去重后推送 QQ
+    enabled: bool = False
+    schedule: str = "0 8 * * *"          # 5 段 cron，固定按东八区解释
+    sources: list[str] = field(default_factory=list)  # RSS/Atom URL 清单
+    source: str = "news"                # Notification.source，用于 routes 匹配
+    title: str = "每日新闻"
+    max_items: int = 8                  # 单次最多推送条数
+    max_age_hours: int = 48              # 丢弃早于该时间的条目（无发布时间的不丢）
+    summary: bool = False               # 是否调用已配置的 AI 模型生成摘要（默认不调用）
+    data_dir: str = "dailynews"          # 去重状态目录（相对运行目录）
+    request_timeout: float = 20.0
+
+
+@dataclass
 class QqwsCfg:
     # QQ 官方网关长连接插件（qqws）：全进程唯一的收消息入口，
     # 收到 dispatch 事件后广播给其他插件（chatdownload 归档、reminders 指令等）
@@ -320,6 +335,7 @@ class Config:
     devices: DevicesCfg = field(default_factory=DevicesCfg)
     keyadmin: KeyadminCfg = field(default_factory=KeyadminCfg)
     chatdownload: ChatdownloadCfg = field(default_factory=ChatdownloadCfg)
+    dailynews: DailynewsCfg = field(default_factory=DailynewsCfg)
     qqws: QqwsCfg = field(default_factory=QqwsCfg)
     agents: AgentsCfg = field(default_factory=AgentsCfg)
     uploads: UploadsCfg = field(default_factory=UploadsCfg)
@@ -457,6 +473,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         devices=_dd(raw.get("devices"), DevicesCfg),
         keyadmin=_dd(raw.get("keyadmin"), KeyadminCfg),
         chatdownload=_dd(raw.get("chatdownload"), ChatdownloadCfg),
+        dailynews=_dd(raw.get("dailynews"), DailynewsCfg),
         qqws=_dd(raw.get("qqws"), QqwsCfg),
         agents=_dd(raw.get("agents"), AgentsCfg),
         uploads=_dd(raw.get("uploads"), UploadsCfg),
