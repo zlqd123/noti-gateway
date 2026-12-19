@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <!-- 单色层：透明底，整张图只用 currentColor（作为 <img> 时为黑色，内联时跟随文字颜色）。 -->
+  <path d="M54 54 L54 30 M54 54 L32.4 66.5 M54 54 L75.6 66.5" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+  <g fill="currentColor">
+    <circle cx="54" cy="54" r="10.5"/>
+    <circle cx="54" cy="28" r="6.5"/>
+    <circle cx="31.5" cy="67" r="6.5"/>
+    <circle cx="76.5" cy="67" r="6.5"/>
+    <circle cx="72" cy="36" r="6.5"/>
+  </g>
+</svg>

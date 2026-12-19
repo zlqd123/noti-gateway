@@ -34,7 +34,8 @@ body {
 
 /* Gate 导航保持独立；聊天区及移动端返回行为沿用原布局。 */
 .gate-header { flex: none; display: flex; align-items: center; gap: 24px; min-height: 58px; padding: 9px 18px; border-bottom: 1px solid var(--border); background: var(--bg-side); }
-.gate-brand { color: var(--text); text-decoration: none; font-weight: 650; white-space: nowrap; font-size: 14px; }
+.gate-brand { display: flex; align-items: center; gap: 8px; color: var(--text); text-decoration: none; font-weight: 650; white-space: nowrap; font-size: 14px; }
+.brand-mark { display: block; width: 24px; height: 24px; border-radius: 6px; object-fit: cover; }
 .gate-nav { display: flex; gap: 4px; align-items: center; flex: 1; }
 .gate-nav a { color: var(--text-dim); text-decoration: none; padding: 6px 11px; border-radius: 7px; white-space: nowrap; font-size: 13px; }
 .gate-nav a[aria-current="page"] { color: var(--text); background: var(--accent-soft); }

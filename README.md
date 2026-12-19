@@ -1,5 +1,7 @@
 # noti-gateway
 
+<p align="center"><img src="docs/brand/icon-128.png" width="128" alt="noti-gateway"></p>
+
 统一通知网关。**一个端口（默认 `10086`）同时接收 curl / HTTP / Webhook / WebSocket / 文件分片上行，并提供 SSE 事件订阅流**（出站回执 + QQ 入站消息/按钮回调），支持多个客户端并发长连接，按配置扇出到 **QQ 官方机器人（文本/markdown/ark/raw 透传/图片文件视频音频）/ 任意 Webhook / 出站 WebSocket 连接池**。
 
 > 接入方式、连接协议细节、服务器部署与排错见 **[接入文档.md](接入文档.md)**。
@@ -628,6 +630,20 @@ python -m pytest -q tests/test_holidays.py tests/test_watchdog.py
 - `<你的用户 openid>`：私聊机器人一次，从 `C2C_MESSAGE_CREATE` 事件里取（`opencode/probe-openid.mjs` 可辅助）
 - 网关地址与鉴权（HMAC 密钥，`keys.conf` 的 `kind=hmac` 行）：本网关服务端的 `config.yaml` / `keys.conf`；模板中网关地址以 `<网关地址>` 占位，请按自己的部署填写
 - ZCode 钩子的 `<bash.exe 绝对路径>`：Windows 下钩子运行器要求可执行文件绝对路径（如 Git Bash 的 `D:/Git/bin/bash.exe`）
+
+## 品牌资源
+
+图标是「枢纽 + 提示点」：中心向三个节点扇出，右上角一个未读点。noti-gateway 与 Android 收件端 noti-android 共用。
+
+| 文件 | 用途 |
+|---|---|
+| `docs/brand/icon.svg` | 母版（108 画布，青绿渐变底） |
+| `docs/brand/icon-foreground.svg`、`icon-monochrome.svg` | 透明底的前景层、单色层 |
+| `docs/brand/icon-<size>.png` | 16 / 24 / 32 / 48 / 64 / 96 / 128 / 180 / 192 / 256 / 512 / 1024 |
+| `docs/brand/favicon.ico` | 16 / 32 / 48 三合一 |
+
+- Gate 页头部 logo、favicon、apple-touch-icon 用的是 `noti_gateway/plugins/gate/static/` 下的 `icon.svg`、`favicon.ico`、`apple-touch-icon.png`。
+- Android 端的自适应图标（背景、前景、单色三层）和通知小图标用的是同一份路径数据，见 noti-android 的 `res/drawable/ic_launcher_*.xml` 与 `res/mipmap-anydpi-v26/`。
 
 ## 隐私约定
 
